@@ -82,6 +82,7 @@ out
 # Nuxt.js build / generate output
 .nuxt
 dist
+.pulsesync-dev/
 
 # Gatsby files
 .cache/
@@ -138,5 +139,3 @@ dist
 # Vite logs files
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
-.qwen/
-QWEN.md
