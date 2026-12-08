@@ -17,6 +17,10 @@ const addonConfig = {
     // со scoped-CSS (по умолчанию) правила не доходят до плеера и подложка
     // перекрывает холст.
     cssScope: 'global',
+    // id этого аддона в магазине PulseSync. Сборка его не использует; по нему
+    // yarn sync / yarn dev разрешают обновить установленную из магазина копию,
+    // сохранив её поля магазина в metadata.json.
+    storeAddonId: '22281ad0-f9ca-4dbf-991b-739a8503f5b3',
 }
 
 export default addonConfig
