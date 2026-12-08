@@ -1,43 +1,34 @@
-import './styles.css'
+import { player } from '@pulsesync/addon-sdk'
 
-import addonConfig from '../addon.config.mjs'
-import { getAddonSettings, readBooleanSetting, readNumberSetting, readStringSetting, readSelectSetting } from './pulsesync'
 import {
-    BG_LIGHTNESS,
-    BG_LIGHTNESS_DARK_FLOOR,
+    blendHex,
+    computeBgColorOffset,
+    dominantBgFromPalette,
+    expandDerivedPalette,
+    hexToRgb,
+    hexToRgbFloat,
+    lerp,
+    liftSilkPalette,
+    mixDerivedWithCover,
+    rgbToHex,
+} from './colors'
+import {
     BLOB_COUNT_DIVISOR_PX,
-    BLOB_COUNT_MAX,
-    BLOB_COUNT_MIN,
-    BLOB_COUNT_MIN_SETTING_MAX,
-    BLOB_COUNT_MIN_SETTING_MIN,
     BLOB_FLOW_DEFAULT,
-    BLOB_FLOW_MAX,
-    BLOB_FLOW_MIN,
     BLOB_HIGHLIGHT_DEFAULT,
-    BLOB_HIGHLIGHT_MAX,
-    BLOB_HIGHLIGHT_MIN,
     BLOB_ORBIT_MAX,
     BLOB_ORBIT_MIN,
+    BLOB_PAUSE_SPEED,
     BLOB_PULSE_AMPLITUDE,
     BLOB_RADIUS_INITIAL,
     BLOB_RADIUS_MAX,
     BLOB_RADIUS_MIN,
     BLOB_SATURATION_DEFAULT,
-    BLOB_SATURATION_MAX,
-    BLOB_SATURATION_MIN,
     BLOB_SPEED_DRIFT_MAX,
     BLOB_SPEED_DRIFT_MIN,
-    BLOB_SPEED_MAX,
-    BLOB_SPEED_MIN,
     BLOB_SPEED_PULSE_MAX,
     BLOB_SPEED_PULSE_MIN,
     BLOB_WARP_DEFAULT,
-    BLOB_WARP_MAX,
-    BLOB_WARP_MIN,
-    BLUR_DESKTOP_PX,
-    BLUR_MOBILE_PX,
-    BG_LIGHTNESS_MAX,
-    BG_LIGHTNESS_MIN,
     CANVAS_ROTATION_RAD_PER_MS,
     CLUSTER_MERGE_RGB_DIST,
     COVER_DEBOUNCE_MS,
@@ -49,234 +40,26 @@ import {
     FPS_UPDATE_INTERVAL_MS,
     INITIAL_BACKGROUND_COLOR,
     INITIAL_FRAME_DELTA_MS,
-    JSON_POLLER_INTERVAL_MS,
-    JSON_POLLER_URL,
-    LOG_PREFIX,
-    MAX_RETRIES,
-    MODAL_SELECTOR,
     MOBILE_BREAKPOINT_PX,
-    PALETTE_BLEND_SPEED_MAX,
-    PALETTE_BLEND_SPEED_MIN,
-    PALETTE_FADE_MS,
-    PALETTE_FADE_MS_MAX,
-    PALETTE_FADE_MS_MIN,
+    MODAL_SELECTOR,
     PALETTE_SOURCE_COVER,
-    PALETTE_SOURCE_DEFAULT,
     PALETTE_SOURCE_DERIVED,
     PALETTE_SOURCE_MIXED,
-    PALETTE_SOURCE_VALUES,
     PALETTE_WAVE_SPREAD,
     POSTER_CONTENT_SELECTOR,
-    RETRY_DELAY_MS,
-    BLOB_PAUSE_SPEED,
+    RENDER_MODE_SILK,
+    SILK_MIN_LIGHTNESS,
+    SILK_PALETTE_SIZE,
+    SILK_TIME_SCALE,
 } from './constants'
-import { AddonSettings } from '@pulsesync/yamusic-types'
-import { Addon } from '@pulsesync/yamusic-types'
-
-// ---------------------------------------------------------------------------
-// Публичный API rescaleBlobSpeed()
-// ---------------------------------------------------------------------------
+import { debug, log } from './log'
+import { clampNumber, DEFAULT_RUNTIME_SETTINGS, type AddonRuntimeSettings } from './runtimeSettings'
+import { FRAG_SRC, SILK_FRAG_SRC, SILK_VERT_SRC, VERT_SRC } from './shaders'
+import { TrackColorsWatcher, type TrackUpdate } from './trackColors'
 
 // Длительность плавного перехода скорости блобов «по умолчанию», если вызывающий
 // код (в т.ч. window.rescaleBlobSpeed()) не указал свою durationMs.
 const DEFAULT_BLOB_SPEED_TRANSITION_MS = 1000
-
-// ---------------------------------------------------------------------------
-// Шейдеры WebGL2
-// ---------------------------------------------------------------------------
-
-// Вершинный шейдер:
-// Преобразует локальные вершины quad'а блоба (-1..1) в clip-space.
-// Применяет поворот холста (как mat2-юниформ) вокруг центра холста.
-// Все позиционные вычисления ведутся в CSS-пикселях; DPR учитывается во viewport.
-const VERT_SRC = /* glsl */ `#version 300 es
-precision highp float;
-
-// Единичный квадрат: (-1,-1) … (1,1)
-in vec2 a_unitPos;
-
-uniform vec2  u_resolution;  // размер холста в CSS-пикселях
-uniform mat2  u_rotation;    // матрица поворота вокруг центра холста
-uniform vec2  u_blobCenter;  // центр блоба в CSS-пикселях
-uniform float u_blobRadius;  // радиус блоба в CSS-пикселях
-
-out vec2 v_localPos;         // передаётся во фрагментный шейдер (-1..1)
-
-void main() {
-    v_localPos = a_unitPos;
-
-    // Мировая позиция в CSS-пикселях
-    vec2 worldPos = u_blobCenter + a_unitPos * u_blobRadius;
-
-    // Поворот вокруг центра холста
-    vec2 centre = u_resolution * 0.5;
-    worldPos = u_rotation * (worldPos - centre) + centre;
-
-    // CSS-пиксели → clip-space (Y инвертируется)
-    vec2 clip = (worldPos / u_resolution) * 2.0 - 1.0;
-    clip.y = -clip.y;
-
-    gl_Position = vec4(clip, 0.0, 1.0);
-}
-`
-
-// Фрагментный шейдер (v2.1 — Apple Music style «дышащие облака», оптимизирован):
-//
-// - Без offscreen canvas: альфа блоба формируется полностью процедурно.
-// - Одноуровневый domain warping: координаты пикселя деформируются одной итерацией
-//   FBM, что даёт текучую форму без квадратичной стоимости двухуровневого варианта.
-// - FBM развёрнут вручную (3 октавы, без цикла) — компилятор GPU разворачивает
-//   детерминированно и инлайнит, тогда как цикл с int-счётчиком часто не векторизуется.
-// - Early-discard по dist > 0.65: отсекает ~40% пикселей в каёвочной зоне до того,
-//   как мы заплатим за FBM. Эти пиксели всё равно были бы с альфой 0.
-// - При u_warp=0 не считается второй проход fbm(p): форма вырождается в mix(0.5, ...),
-//   сохраняя визуальный результат (без деформации шум всё равно [0..1]).
-// - Внутренний highlight: центр пятна заметно ярче, имитируя блик/свечение, как
-//   в полноэкранном плеере Apple Music.
-// - Saturation boost: финальный цвет проходит через linear-luma-mix.
-const FRAG_SRC = /* glsl */ `#version 300 es
-precision mediump float;
-
-in vec2 v_localPos;
-
-uniform vec3  u_color;        // целевой (новый) цвет в линейном RGB [0-1]
-uniform vec3  u_prevColor;    // предыдущий цвет в линейном RGB [0-1]
-uniform float u_blendT;       // 0 = prevColor, 1 = color  (до smoothstep)
-uniform float u_time;         // глобальное время в секундах (для FBM)
-uniform float u_aspect;       // width/height canvas (для круглых, а не эллиптических пятен)
-uniform float u_warp;         // сила domain warping [0..1]
-uniform float u_flow;         // скорость течения шума [0..1]
-uniform float u_saturation;   // boost насыщенности [0.8..1.5]
-uniform float u_highlight;    // подсветка центра [0..1]
-
-out vec4 outColor;
-
-// 2D hash (без текстуры, чистый GLSL). Полиномиальный hash — стабильный
-// на любых драйверах, тогда как fract(sin(dot(...))) часто даёт полосы.
-float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
-// Value noise с бикубической интерполяцией (u = f*f*(3-2f)).
-// 4 вызова hash21 на пиксель — это самый тяжёлый кусок шейдера, поэтому
-// считаем его минимальное количество раз.
-float vnoise(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    float a = hash21(i);
-    float b = hash21(i + vec2(1.0, 0.0));
-    float c = hash21(i + vec2(0.0, 1.0));
-    float d = hash21(i + vec2(1.0, 1.0));
-    vec2 u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-// 3-октавный FBM, развёрнутый вручную (без цикла). Лакьюнес 0.5.
-// На мобильных Adreno/Mali развёрнутый FBM на 30-50% быстрее циклического.
-float fbm3(vec2 p) {
-    float v = 0.5 * vnoise(p);
-    v += 0.25 * vnoise(p * 2.0 + vec2(7.3, 1.7));
-    v += 0.125 * vnoise(p * 4.0 + vec2(3.1, 9.4));
-    return v;
-}
-
-void main() {
-    // 1. Локальные координаты в «единицах радиуса» (-1..1), исправляем эллиптичность.
-    vec2 p = vec2(v_localPos.x * u_aspect, v_localPos.y);
-    float dist = length(p);
-
-    // 2. Early discard: за пределами 0.65 радиуса пиксель всё равно
-    //    прозрачный (radial = 0 при dist >= 1.0, на 0.65 уже 0.27,
-    //    и умножение на noiseMod вряд ли даст >0.01). Экономим FBM
-    //    на ~40% пикселей всех блобов.
-    if (dist > 0.65) discard;
-
-    // 3. Дыхание блоба: медленная пульсация радиуса маски, ±3%.
-    //    Даёт органическое ощущение "живого" пятна без доп. текстур.
-    float breathe = 0.03 * sin(u_time * 0.6 + dist * 4.0);
-    float radial = 1.0 - smoothstep(0.45 + breathe, 1.0, dist);
-
-    // 4. Один проход domain warping. q.x и q.y считаются ОДНИМ fbm3
-    //    с большим смещением между осями (3.7 vs 11.2) — это даёт
-    //    независимые каналы при одном проходе по шуму (4 вызова vnoise,
-    //    а не 8, как было бы при двух fbm).
-    float t = u_time * u_flow;
-    vec2 q = vec2(
-        fbm3(p * 0.9 + vec2(0.0, 0.0) + t * 0.13),
-        fbm3(p * 0.9 + vec2(3.7, 11.2) + t * 0.17)
-    );
-
-    // 5. Финальный FBM. При u_warp=0 — не считаем warped вовсе, берём
-    //    нейтральный 0.5, что соответствует «нет деформации» (fbm без
-    //    смещения всё равно колеблется около 0.5).
-    float f = (u_warp > 0.0) ? fbm3(p * 2.0 + u_warp * 2.0 * q) : 0.5;
-
-    // 6. Модуляция альфа шумом: 0.5..1.3 от радиальной маски.
-    float noiseMod = 0.5 + 0.8 * f;
-    float alpha = radial * noiseMod * 0.85;
-    alpha = clamp(alpha, 0.0, 0.95);
-
-    if (alpha < 0.005) discard;
-
-    // 7. Цвет с цветовым лерпом prev→current (smoothstep для естественного темпа).
-    float bT = u_blendT * u_blendT * (3.0 - 2.0 * u_blendT);
-    vec3 baseColor = mix(u_prevColor, u_color, bT);
-
-    // 8. Псевдо-Френель: истончение цвета к краю имитирует подповерхностное
-    //    рассеяние света внутри "стеклянного" блоба. Дёшево — одна pow().
-    float fresnel = pow(clamp(dist / 0.65, 0.0, 1.0), 2.5);
-    vec3 edgeTint = mix(baseColor, vec3(1.0), 0.15 * fresnel);
-
-    // 9. Лёгкий хроматический сдвиг на краю: R чуть смещён наружу,
-    //    B чуть внутрь — псевдо-дисперсия без доп. сэмплов текстуры,
-    //    использует уже посчитанный noiseMod как модулятор силы.
-    float chroma = fresnel * noiseMod * 0.06;
-    vec3 finalColor = edgeTint + vec3(chroma, 0.0, -chroma);
-
-    // 10. Подсветка центра.
-    float hl = u_highlight * (1.0 - dist);
-    finalColor = mix(finalColor, min(finalColor + vec3(0.22), vec3(1.0)), hl);
-
-    // 11. Saturation boost.
-    float luma = dot(finalColor, vec3(0.2126, 0.7152, 0.0722));
-    finalColor = mix(vec3(luma), finalColor, u_saturation);
-
-    outColor = vec4(clamp(finalColor, 0.0, 1.0), alpha);
-}
-`
-// ---------------------------------------------------------------------------
-// Логирование
-// ---------------------------------------------------------------------------
-
-function log(message: string, ...args: unknown[]): void {
-    if (getAddonSettings(addonConfig.name).getCurrent().enableLogging.value === true) {
-        console.log(`${LOG_PREFIX} ${message}`, ...args)
-    }
-}
-
-function debug(message: string, ...args: unknown[]): void {
-    if (getAddonSettings(addonConfig.name).getCurrent().enableLogging.value === true) {
-        console.debug(`${LOG_PREFIX} ${message}`, ...args)
-    }
-}
-
-function error(message: string, ...args: unknown[]): void {
-    if (getAddonSettings(addonConfig.name).getCurrent().enableLogging.value === true) {
-        console.error(`${LOG_PREFIX} ${message}`, ...args)
-        for (const arg of args) {
-            if (arg instanceof Error) {
-                if (arg.message) console.error(`${LOG_PREFIX}   message:`, arg.message)
-                if (arg.stack) console.error(`${LOG_PREFIX}   stack:`, arg.stack)
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Типы
-// ---------------------------------------------------------------------------
 
 // Blob больше не хранит canvas-текстуры — смешивание цветов выполняется
 // полностью во фрагментном шейдере через u_prevColor / u_color / u_blendT.
@@ -299,575 +82,11 @@ type Blob = {
     colorOffset: number // сдвиг фазы для волнового перехода
 }
 
-// Все настройки, читаемые из PulseSync, + выводимые runtime-параметры.
-type PaletteSource = '0' | '1' | '2' // 0 - cover 1 - derivedColors 2 - mixed
-
-type AddonRuntimeSettings = {
-    enabled: boolean
-    showFps: boolean
-    enableLogging: boolean
-    filter: string
-    paletteFadeMs: number
-    blobCountMin: number
-    blobSpeed: number
-    bgLightness: number
-    paletteBlendSpeed: number
-    warp: number
-    flow: number
-    saturation: number
-    highlight: number
-    paletteSource: PaletteSource
-}
-
-// ---------------------------------------------------------------------------
-// Хелперы настроек (без изменений)
-// ---------------------------------------------------------------------------
-
-// Единая карта ключей настроек PulseSync → удобно перебирать и не даёт
-// разъехаться именам констант и реальным ключам в хранилище.
-const SETTING_KEYS = {
-    enabled: 'enabled',
-    paletteSource: 'paletteSource',
-    showFps: 'showFps',
-    enableLogging: 'enableLogging',
-    filter: 'filter',
-    paletteFadeMs: 'paletteFadeMs',
-    paletteBlendSpeed: 'paletteBlendSpeed',
-    blobCountMin: 'blobCountMin',
-    blobSpeed: 'blobSpeed',
-    bgLightness: 'bgLightness',
-    warp: 'warp',
-    flow: 'flow',
-    saturation: 'saturation',
-    highlight: 'highlight',
-} as const
-
-const DEFAULT_RUNTIME_SETTINGS: AddonRuntimeSettings = {
-    enabled: true,
-    showFps: false,
-    enableLogging: false,
-    filter: '',
-    paletteFadeMs: PALETTE_FADE_MS,
-    blobCountMin: BLOB_COUNT_MIN,
-    blobSpeed: 1,
-    bgLightness: BG_LIGHTNESS,
-    paletteBlendSpeed: 1,
-    warp: BLOB_WARP_DEFAULT,
-    flow: BLOB_FLOW_DEFAULT,
-    saturation: BLOB_SATURATION_DEFAULT,
-    highlight: BLOB_HIGHLIGHT_DEFAULT,
-    paletteSource: PALETTE_SOURCE_DEFAULT,
-}
-
-function sanitizeFilter(raw: unknown): string {
-    const value = typeof raw === 'string' ? raw.trim() : ''
-    if (!value || value.toLowerCase() === 'none') {
-        log('sanitizeFilter: значение пустое или "none" → используем "blur(100px)"')
-        return 'blur(100px)'
-    }
-    const FUNCTIONS = ['blur', 'saturate', 'contrast', 'brightness', 'hue-rotate', 'invert', 'grayscale', 'sepia', 'drop-shadow']
-    const allowed = new RegExp(`^([a-z-]+\\([^()]*\\)\\s*)+$`, 'i')
-    if (!allowed.test(value)) {
-        log(`sanitizeFilter: значение "${value}" не прошло проверку синтаксиса CSS-фильтра, откат к дефолту "${DEFAULT_RUNTIME_SETTINGS.filter}"`)
-        return DEFAULT_RUNTIME_SETTINGS.filter
-    }
-    for (const fn of FUNCTIONS) {
-        if (new RegExp(`\\b${fn}\\s*\\(`, 'i').test(value)) {
-            log(`sanitizeFilter: значение "${value}" принято (найдена разрешённая функция "${fn}")`)
-            return value
-        }
-    }
-    log(`sanitizeFilter: значение "${value}" не содержит ни одной разрешённой функции фильтра, откат к дефолту`)
-    return DEFAULT_RUNTIME_SETTINGS.filter
-}
-
-function clampNumber(value: number, min: number, max: number): number {
-    if (!Number.isFinite(value)) return min
-    return Math.min(max, Math.max(min, value))
-}
-
-function sanitizeSettings(raw: Partial<AddonRuntimeSettings>): AddonRuntimeSettings {
-    log('sanitizeSettings: получены сырые настройки для валидации', raw)
-    const result: AddonRuntimeSettings = {
-        enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_RUNTIME_SETTINGS.enabled,
-        showFps: typeof raw.showFps === 'boolean' ? raw.showFps : DEFAULT_RUNTIME_SETTINGS.showFps,
-        enableLogging: typeof raw.enableLogging === 'boolean' ? raw.enableLogging : DEFAULT_RUNTIME_SETTINGS.enableLogging,
-        filter: sanitizeFilter(raw.filter ?? DEFAULT_RUNTIME_SETTINGS.filter),
-        paletteFadeMs: clampNumber(raw.paletteFadeMs ?? DEFAULT_RUNTIME_SETTINGS.paletteFadeMs, PALETTE_FADE_MS_MIN, PALETTE_FADE_MS_MAX),
-        blobCountMin: Math.round(
-            clampNumber(raw.blobCountMin ?? DEFAULT_RUNTIME_SETTINGS.blobCountMin, BLOB_COUNT_MIN_SETTING_MIN, BLOB_COUNT_MIN_SETTING_MAX),
-        ),
-        blobSpeed: clampNumber(raw.blobSpeed ?? DEFAULT_RUNTIME_SETTINGS.blobSpeed, BLOB_SPEED_MIN, BLOB_SPEED_MAX),
-        bgLightness: clampNumber(raw.bgLightness ?? DEFAULT_RUNTIME_SETTINGS.bgLightness, BG_LIGHTNESS_MIN, BG_LIGHTNESS_MAX),
-        paletteBlendSpeed: clampNumber(
-            raw.paletteBlendSpeed ?? DEFAULT_RUNTIME_SETTINGS.paletteBlendSpeed,
-            PALETTE_BLEND_SPEED_MIN,
-            PALETTE_BLEND_SPEED_MAX,
-        ),
-        warp: clampNumber(raw.warp ?? DEFAULT_RUNTIME_SETTINGS.warp, BLOB_WARP_MIN, BLOB_WARP_MAX),
-        flow: clampNumber(raw.flow ?? DEFAULT_RUNTIME_SETTINGS.flow, BLOB_FLOW_MIN, BLOB_FLOW_MAX),
-        saturation: clampNumber(raw.saturation ?? DEFAULT_RUNTIME_SETTINGS.saturation, BLOB_SATURATION_MIN, BLOB_SATURATION_MAX),
-        highlight: clampNumber(raw.highlight ?? DEFAULT_RUNTIME_SETTINGS.highlight, BLOB_HIGHLIGHT_MIN, BLOB_HIGHLIGHT_MAX),
-        paletteSource: (() => {
-            const n = Number(raw.paletteSource)
-
-            if (Number.isInteger(n) && n >= 0 && n < PALETTE_SOURCE_VALUES.length) {
-                return n as PaletteSource
-            }
-
-            return DEFAULT_RUNTIME_SETTINGS.paletteSource
-        })(),
-    }
-    log('sanitizeSettings: итоговые провалидированные настройки', result)
-    return result
-}
-
-// Читает «сырое» значение настроек PulseSync (объект settings, полученный
-// через store.getCurrent() или из колбэка onChange) и приводит его к
-// AddonRuntimeSettings. Единая точка чтения — используется и при первом
-// старте (readRuntimeSettings), и при live-обновлении настроек (watchModal),
-// чтобы порядок полей и дефолты не могли разъехаться между двумя местами.
-function buildRuntimeSettingsFromStore(settings: AddonSettings): AddonRuntimeSettings {
-    return {
-        enabled: readBooleanSetting(settings, SETTING_KEYS.enabled, DEFAULT_RUNTIME_SETTINGS.enabled),
-        showFps: readBooleanSetting(settings, SETTING_KEYS.showFps, DEFAULT_RUNTIME_SETTINGS.showFps),
-        enableLogging: readBooleanSetting(settings, SETTING_KEYS.enableLogging, DEFAULT_RUNTIME_SETTINGS.enableLogging),
-        filter: readStringSetting(settings, SETTING_KEYS.filter, DEFAULT_RUNTIME_SETTINGS.filter),
-        paletteFadeMs: readNumberSetting(settings, SETTING_KEYS.paletteFadeMs, DEFAULT_RUNTIME_SETTINGS.paletteFadeMs),
-        paletteBlendSpeed: readNumberSetting(settings, SETTING_KEYS.paletteBlendSpeed, DEFAULT_RUNTIME_SETTINGS.paletteBlendSpeed),
-        blobCountMin: readNumberSetting(settings, SETTING_KEYS.blobCountMin, DEFAULT_RUNTIME_SETTINGS.blobCountMin),
-        blobSpeed: readNumberSetting(settings, SETTING_KEYS.blobSpeed, DEFAULT_RUNTIME_SETTINGS.blobSpeed),
-        bgLightness: readNumberSetting(settings, SETTING_KEYS.bgLightness, DEFAULT_RUNTIME_SETTINGS.bgLightness),
-        warp: readNumberSetting(settings, SETTING_KEYS.warp, DEFAULT_RUNTIME_SETTINGS.warp),
-        flow: readNumberSetting(settings, SETTING_KEYS.flow, DEFAULT_RUNTIME_SETTINGS.flow),
-        saturation: readNumberSetting(settings, SETTING_KEYS.saturation, DEFAULT_RUNTIME_SETTINGS.saturation),
-        highlight: readNumberSetting(settings, SETTING_KEYS.highlight, DEFAULT_RUNTIME_SETTINGS.highlight),
-        paletteSource: readSelectSetting(settings, SETTING_KEYS.paletteSource, DEFAULT_RUNTIME_SETTINGS.paletteSource, PALETTE_SOURCE_VALUES),
-    }
-}
-
-// Формирует лог-строку с ключевыми runtime-параметрами — используется и при
-// старте, и при каждом изменении настроек, чтобы формат сообщения не расходился.
-function describeRuntimeSettings(runtime: AddonRuntimeSettings): string {
-    return (
-        `enabled=${runtime.enabled}, showFps=${runtime.showFps}, filter=${runtime.filter}, ` +
-        `paletteFadeMs=${runtime.paletteFadeMs}, paletteBlendSpeed=${runtime.paletteBlendSpeed}, ` +
-        `blobCountMin=${runtime.blobCountMin}, blobSpeed=${runtime.blobSpeed}, bgLightness=${runtime.bgLightness}, ` +
-        `warp=${runtime.warp}, flow=${runtime.flow}, saturation=${runtime.saturation}, highlight=${runtime.highlight}, ` +
-        `paletteSource=${runtime.paletteSource}`
-    )
-}
-
-function readRuntimeSettings(): AddonRuntimeSettings {
-    log('readRuntimeSettings: читаю текущие настройки аддона из хранилища PulseSync')
-    const settingsStore = getAddonSettings(addonConfig.name)
-    const rawSettings = settingsStore.getCurrent()
-    log('readRuntimeSettings: сырые данные из хранилища получены', rawSettings)
-    return buildRuntimeSettingsFromStore(rawSettings)
-}
-
-// ---------------------------------------------------------------------------
-// TrackJsonPoller — опрашивает локальный JSON-эндпоинт с состоянием плеера
-// и уведомляет о смене трека. Палитра применяется ТОЛЬКО при смене track.id,
-// чтобы не дёргать бленд блобов каждые 2.5 с.
-// ---------------------------------------------------------------------------
-
-// Минимальный набор полей из ответа 127.0.0.1:2007/get_track.
-type JsonTrackDerivedColors = {
-    accent?: unknown
-    waveText?: unknown
-    miniPlayer?: unknown
-    average?: unknown
-}
-type JsonTrack = {
-    id?: unknown
-    derivedColors?: JsonTrackDerivedColors
-}
-type JsonTrackResponse = {
-    track?: JsonTrack
-}
-
-type TrackUpdate = {
-    id: string
-    colors: [string, string, string, string] // accent, waveText, miniPlayer, average
-}
-
-class TrackJsonPoller {
-    private readonly url: string
-    private readonly intervalMs: number
-    private readonly onUpdate: (update: TrackUpdate) => void
-    private readonly onError: (err: unknown) => void
-
-    private timerId: number | null = null
-    private controller: AbortController | null = null
-    private inFlight = false
-
-    constructor(url: string, intervalMs: number, onUpdate: (u: TrackUpdate) => void, onError: (e: unknown) => void) {
-        this.url = url
-        this.intervalMs = intervalMs
-        this.onUpdate = onUpdate
-        this.onError = onError
-    }
-
-    start(): void {
-        if (this.timerId !== null) {
-            log(`TrackJsonPoller.start: поллер уже запущен (url=${this.url}), повторный запуск проигнорирован`)
-            return
-        }
-        log(`TrackJsonPoller.start: запуск опроса ${this.url} с интервалом ${this.intervalMs}мс`)
-        // Сразу дёргаем один раз — не ждём первый tick, иначе первый кадр пустой.
-        void this.tick()
-        this.timerId = window.setInterval(() => void this.tick(), this.intervalMs)
-    }
-
-    stop(): void {
-        if (this.timerId !== null) {
-            window.clearInterval(this.timerId)
-            this.timerId = null
-            log('TrackJsonPoller.stop: интервал опроса остановлен')
-        } else {
-            log('TrackJsonPoller.stop: интервал уже был остановлен ранее')
-        }
-        if (this.controller) {
-            log('TrackJsonPoller.stop: прерываю активный fetch-запрос (AbortController.abort)')
-        }
-        this.controller?.abort()
-        this.controller = null
-        this.inFlight = false
-    }
-
-    private async tick(): Promise<void> {
-        if (this.inFlight) {
-            log('TrackJsonPoller.tick: предыдущий запрос ещё выполняется, пропускаю тик')
-            return
-        }
-        this.inFlight = true
-        this.controller = new AbortController()
-        const startedAt = performance.now()
-        log(`TrackJsonPoller.tick: отправляю запрос → ${this.url}`)
-        try {
-            const res = await fetch(this.url, { signal: this.controller.signal, cache: 'no-store' })
-            const elapsed = (performance.now() - startedAt).toFixed(1)
-            if (!res.ok) {
-                log(`TrackJsonPoller.tick: сервер вернул ошибку HTTP ${res.status} (за ${elapsed}мс)`)
-                this.onError(new Error(`HTTP ${res.status}`))
-                return
-            }
-            log(`TrackJsonPoller.tick: ответ получен за ${elapsed}мс, статус ${res.status}, разбираю JSON`)
-            const data = (await res.json()) as JsonTrackResponse
-            const update = parseTrackUpdate(data)
-            if (update) {
-                log(`TrackJsonPoller.tick: получено валидное обновление трека id="${update.id}", цвета:`, update.colors)
-                this.onUpdate(update)
-            } else {
-                log('TrackJsonPoller.tick: ответ не содержит валидных данных трека (нет id или derivedColors), игнорирую')
-            }
-        } catch (err) {
-            // AbortError при stop() — не считаем ошибкой.
-            if (err instanceof DOMException && err.name === 'AbortError') {
-                log('TrackJsonPoller.tick: запрос был прерван (AbortError), это ожидаемо при остановке поллера')
-                return
-            }
-            log('TrackJsonPoller.tick: ошибка при выполнении запроса или разборе JSON', err)
-            this.onError(err)
-        } finally {
-            this.inFlight = false
-        }
-    }
-}
-
-// Валидирует hex-цвет из track.derivedColors.
-// Принимает '#RGB' / '#RRGGBB' (регистр любой). Возвращает нормализованный '#rrggbb' либо null.
-function normalizeHexColor(raw: unknown): string | null {
-    if (typeof raw !== 'string') {
-        log(`normalizeHexColor: ожидалась строка, получено значение типа "${typeof raw}"`, raw)
-        return null
-    }
-    const value = raw.trim()
-    if (!value.startsWith('#')) {
-        log(`normalizeHexColor: строка "${value}" не начинается с "#"`)
-        return null
-    }
-    const hex = value.slice(1)
-    if (hex.length === 3) {
-        const expanded = hex
-            .split('')
-            .map(ch => ch + ch)
-            .join('')
-        if (!/^[0-9a-fA-F]{6}$/.test(expanded)) {
-            log(`normalizeHexColor: короткий hex "${value}" содержит недопустимые символы`)
-            return null
-        }
-        return `#${expanded.toLowerCase()}`
-    }
-    if (hex.length === 6) {
-        if (!/^[0-9a-fA-F]{6}$/.test(hex)) {
-            log(`normalizeHexColor: hex "${value}" содержит недопустимые символы`)
-            return null
-        }
-        return `#${hex.toLowerCase()}`
-    }
-    log(`normalizeHexColor: неподдерживаемая длина hex-строки "${value}" (${hex.length} символов, ожидалось 3 или 6)`)
-    return null
-}
-
-// Извлекает из JSON { track: { id, derivedColors: { accent, waveText, miniPlayer, average } } }
-// валидный update. Если id или любой из 4 цветов отсутствует/невалиден — возвращает null.
-function parseTrackUpdate(data: unknown): TrackUpdate | null {
-    if (!data || typeof data !== 'object') {
-        log('parseTrackUpdate: корневой объект ответа отсутствует или не является объектом', data)
-        return null
-    }
-    const root = data as JsonTrackResponse
-    const track = root.track
-    if (!track || typeof track !== 'object') {
-        log('parseTrackUpdate: поле "track" отсутствует или не является объектом')
-        return null
-    }
-
-    const id = track.id
-    if (typeof id !== 'string' || id.length === 0) {
-        log('parseTrackUpdate: поле "track.id" отсутствует, не строка или пустое', id)
-        return null
-    }
-
-    const dc = track.derivedColors
-    if (!dc || typeof dc !== 'object') {
-        log(`parseTrackUpdate: track.id="${id}" — поле "derivedColors" отсутствует или не является объектом`)
-        return null
-    }
-
-    const accent = normalizeHexColor(dc.accent)
-    const waveText = normalizeHexColor(dc.waveText)
-    const miniPlayer = normalizeHexColor(dc.miniPlayer)
-    const average = normalizeHexColor(dc.average)
-
-    if (!accent || !waveText || !miniPlayer || !average) {
-        log(`parseTrackUpdate: track.id="${id}" — один или несколько цветов невалидны`, {
-            accent,
-            waveText,
-            miniPlayer,
-            average,
-        })
-        return null
-    }
-
-    log(
-        `parseTrackUpdate: track.id="${id}" успешно разобран, цвета: accent=${accent} waveText=${waveText} miniPlayer=${miniPlayer} average=${average}`,
-    )
-    return { id, colors: [accent, waveText, miniPlayer, average] }
-}
-
-// Дополняет 4-цветную палитру от derivedColors до EXTRACTED_PALETTE_SIZE=6,
-// повторяя первые два цвета. Так палитра блобов «дышит» равномерно и попадает
-// в 6-цветный контракт extractColors().
-function expandDerivedPalette(colors: readonly [string, string, string, string]): string[] {
-    const expanded = [colors[0], colors[1], colors[2], colors[3], colors[0], colors[1]]
-    log('expandDerivedPalette: 4-цветная палитра расширена до 6 цветов', { исходная: colors, результат: expanded })
-    return expanded
-}
-
-// HSL-блендинг двух hex-цветов 50/50. Используется для mixed-режима, где
-// derived-цвета усредняются с топовыми цветами обложки в HSL-пространстве.
-function blendHslHalf(hexA: string, hexB: string): string {
-    const a = hexToHsl(hexA)
-    const b = hexToHsl(hexB)
-    // Hue идёт по короткой дуге (если разница > 180° — берём +360 для a, чтобы не ходить через 0).
-    let h = a.h
-    const diff = b.h - a.h
-    if (diff > 180) h += 360
-    else if (diff < -180) h -= 360
-    const mixedH = (h + b.h) / 2
-    const normalizedH = ((mixedH % 360) + 360) % 360
-    const mixedS = (a.s + b.s) / 2
-    const mixedL = (a.l + b.l) / 2
-    return hslToHex(normalizedH, mixedS, mixedL)
-}
-
-// Смешивает 4-цветную derived-палитру с 2 топовыми цветами обложки попарно
-// (HSL-блендинг 50/50) и дополняет до 6 уникальных цветов повтором первых двух.
-// Если topColors пуст (обложка ещё не пришла в mixed-режиме) — fallback на
-// expandDerivedPalette.
-function mixDerivedWithCover(derived: readonly [string, string, string, string], topColors: readonly string[]): string[] {
-    if (topColors.length < 2) {
-        log('mixDerivedWithCover: топовые цвета обложки отсутствуют, fallback на expandDerivedPalette')
-        return expandDerivedPalette(derived)
-    }
-    const [t0, t1] = topColors
-    const mixed: string[] = [blendHslHalf(derived[0], t0), blendHslHalf(derived[1], t1), blendHslHalf(derived[2], t0), blendHslHalf(derived[3], t1)]
-    const expanded = [mixed[0], mixed[1], mixed[2], mixed[3], mixed[0], mixed[1]]
-    log('mixDerivedWithCover: 4 derived × 2 cover → 6 mixed (HSL 50/50)', { derived, top: topColors, mixed: expanded })
-    return expanded
-}
-
-// ---------------------------------------------------------------------------
-// Цветовые утилиты — единая реализация hex/rgb/hsl-конвертации.
-// Используются и на уровне модуля (blendHslHalf/mixDerivedWithCover), и
-// внутри CanvasBackground (блобы, переходы фона, извлечение палитры из
-// обложки), чтобы не поддерживать две параллельные реализации одной и той же
-// математики.
-// ---------------------------------------------------------------------------
-
-function clamp01(value: number): number {
-    return Math.max(0, Math.min(1, value))
-}
-
-function lerp(a: number, b: number, t: number): number {
-    return a + (b - a) * t
-}
-
-function hexToRgb(hex: string): { r: number; g: number; b: number } {
-    return {
-        r: parseInt(hex.slice(1, 3), 16),
-        g: parseInt(hex.slice(3, 5), 16),
-        b: parseInt(hex.slice(5, 7), 16),
-    }
-}
-
-// Нормализует hex-цвет к тройке float [0, 1] — формат, который ожидают
-// WebGL-юниформы u_color/u_prevColor.
-function hexToRgbFloat(hex: string): [number, number, number] {
-    const { r, g, b } = hexToRgb(hex)
-    return [r / 255, g / 255, b / 255]
-}
-
-function rgbToHex(r: number, g: number, b: number): string {
-    return '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('')
-}
-
-// Линейно интерполирует между двумя hex-цветами в RGB-пространстве.
-function blendHex(a: string, b: string, t: number): string {
-    const ca = hexToRgb(a)
-    const cb = hexToRgb(b)
-    return rgbToHex(Math.round(lerp(ca.r, cb.r, t)), Math.round(lerp(ca.g, cb.g, t)), Math.round(lerp(ca.b, cb.b, t)))
-}
-
-function rgbToHsl(r: number, g: number, b: number): { h: number; s: number; l: number } {
-    const rn = r / 255
-    const gn = g / 255
-    const bn = b / 255
-    const max = Math.max(rn, gn, bn)
-    const min = Math.min(rn, gn, bn)
-    const l = (max + min) / 2
-    let h = 0
-    let s = 0
-    if (max !== min) {
-        const d = max - min
-        s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
-        switch (max) {
-            case rn:
-                h = (gn - bn) / d + (gn < bn ? 6 : 0)
-                break
-            case gn:
-                h = (bn - rn) / d + 2
-                break
-            default:
-                h = (rn - gn) / d + 4
-        }
-        h *= 60
-    }
-    return { h, s, l }
-}
-
-function hexToHsl(hex: string): { h: number; s: number; l: number } {
-    const { r, g, b } = hexToRgb(hex)
-    return rgbToHsl(r, g, b)
-}
-
-// HSL → (r, g, b) в [0, 255]. h в градусах [0, 360), s/l в [0, 1].
-function hslToRgb(h: number, s: number, l: number): { r: number; g: number; b: number } {
-    const c = (1 - Math.abs(2 * l - 1)) * s
-    const x = c * (1 - Math.abs(((h / 60) % 2) - 1))
-    const m = l - c / 2
-    let r1 = 0
-    let g1 = 0
-    let b1 = 0
-    if (h < 60) {
-        r1 = c
-        g1 = x
-        b1 = 0
-    } else if (h < 120) {
-        r1 = x
-        g1 = c
-        b1 = 0
-    } else if (h < 180) {
-        r1 = 0
-        g1 = c
-        b1 = x
-    } else if (h < 240) {
-        r1 = 0
-        g1 = x
-        b1 = c
-    } else if (h < 300) {
-        r1 = x
-        g1 = 0
-        b1 = c
-    } else {
-        r1 = c
-        g1 = 0
-        b1 = x
-    }
-    return {
-        r: Math.round((r1 + m) * 255),
-        g: Math.round((g1 + m) * 255),
-        b: Math.round((b1 + m) * 255),
-    }
-}
-
-function hslToHex(h: number, s: number, l: number): string {
-    const { r, g, b } = hslToRgb(h, s, l)
-    return rgbToHex(r, g, b)
-}
-
-// Вычисляет цвет bgDiv по топовому кластеру палитры обложки: сохраняет H и S,
-// а L линейно интерполируется от BG_LIGHTNESS_DARK_FLOOR (для L=0 в обложке)
-// к bgLightness (для L=1). При bgLightness=1 фон совпадает с доминантой; при
-// bgLightness=0.9 — почти совпадает; floor не даёт провалиться в чёрный для
-// очень тёмных обложек.
-//
-// ВАЖНО: у HSL знаменатель формулы S — (max+min) при L≈0 и (2-max-min) при
-// L≈1 — стремится к нулю. Из-за этого для почти-чёрных или почти-белых
-// пикселей (типичный тёмный фон обложки + JPEG-шум в 2-3 значения на канал)
-// S и H вычисляются из чистого шума сжатия и могут давать S=15-20% и
-// произвольный H. Пока цвет тёмный, этот шум не виден. Но именно этот
-// почти-чёрный кластер чаще всего оказывается «доминирующим» (самый большой
-// по площади — фон обложки), и когда мы поднимаем его L до bgLightness
-// (~0.9), шумовой оттенок становится ярко видимым цветным кастом (часто
-// зеленоватым/оливковым) вместо нейтрального серого. saturationConfidence
-// гасит S тем сильнее, чем ближе L исходного цвета к 0 или к 1.
-function dominantBgFromPalette(palette: string[], bgLightness: number): string {
-    const dominant = palette.length > 0 ? palette[0] : FALLBACK_PALETTE[0]
-    const { h, s, l } = hexToHsl(dominant)
-
-    // На L=0 или L=1 доверия к S нет вовсе (0), к L=0.12/0.88 — доверие полное (1).
-    const NOISE_FLOOR_L = 0.12
-    const saturationConfidence = Math.min(clamp01(l / NOISE_FLOOR_L), clamp01((1 - l) / NOISE_FLOOR_L))
-    const reliableS = s * saturationConfidence
-
-    const l2 = BG_LIGHTNESS_DARK_FLOOR + (bgLightness - BG_LIGHTNESS_DARK_FLOOR) * l
-    const { r, g, b } = hslToRgb(h, reliableS, clamp01(l2))
-    return rgbToHex(r, g, b)
-}
-
-// Возвращает сдвиг фазы бленда фона в координатах colorMix [0..1], чтобы
-// кривая фона совпадала с одной из кривых блобов. У блобов:
-//   colorOffset_i = (i / paletteLength) * PALETTE_WAVE_SPREAD,
-//   rawT_i = clamp(blob.colorMix - colorOffset_i).
-// Фон не имеет индекса i — берём медиану диапазона: (paletteLength-1)/(2*paletteLength) *
-// PALETTE_WAVE_SPREAD. Для нечётной длины палитры это ровно середина волны; для чётной —
-// смещён на половину шага к более «позднему» блобу. В обоих случаях фон стартует и
-// финиширует вместе со всеми блобами (colorMix=0..1 — общая шкала).
-function computeBgColorOffset(paletteLength: number): number {
-    if (paletteLength <= 0) return 0
-    const denom = 2 * paletteLength
-    return ((paletteLength - 1) / denom) * PALETTE_WAVE_SPREAD
-}
-
 // ---------------------------------------------------------------------------
 // CanvasBackground
 // ---------------------------------------------------------------------------
 
-class CanvasBackground {
+export class CanvasBackground {
     private container: HTMLElement
     private readonly canvas: HTMLCanvasElement
     private readonly gl: WebGL2RenderingContext
@@ -894,6 +113,21 @@ class CanvasBackground {
     private uSaturation!: WebGLUniformLocation
     private uHighlight!: WebGLUniformLocation
 
+    // Режим «Шёлк»: отдельная программа с полноэкранным треугольником.
+    // Блобы при этом продолжают считаться на CPU (это дёшево), чтобы при
+    // переключении обратно на кружки фон продолжился с того же состояния.
+    private silkProgram!: WebGLProgram
+    private silkVao!: WebGLVertexArrayObject
+    private silkBuffer!: WebGLBuffer
+    private silkU!: Record<'res' | 'time' | 'mix' | 'flow' | 'fold' | 'sat' | 'lum' | 'pal' | 'prev', WebGLUniformLocation>
+    // Палитры шейдера: 6 цветов × RGB, от тёмного к светлому.
+    private silkPal = new Float32Array(SILK_PALETTE_SIZE * 3)
+    private silkPrev = new Float32Array(SILK_PALETTE_SIZE * 3)
+    private silkMix = 1
+    // Время ткани в секундах: копится с учётом скорости и паузы, поэтому
+    // замедление на паузе не даёт рывка, в отличие от умножения общего времени.
+    private silkTime = 0
+
     // Фоновый <div>, рендерящийся ПОД прозрачным WebGL-канвасом.
     // Переходы цвета фона применяются здесь, чтобы CSS-blur на canvas
     // размывал только блобы, но не фоновую заливку.
@@ -910,9 +144,13 @@ class CanvasBackground {
     private speedTransitionElapsedMs = 0
     private speedTransitionDurationMs = 0
 
-    private addon!: Addon
+    // Отписка от снимков плеера (play/pause → скорость блобов).
+    private unsubscribePlayer: (() => void) | null = null
+    private wasPlaying: boolean | null = null
     private animationTime = 0
     private lastTime = 0
+    // Время последнего отрисованного кадра — для ограничения FPS (settings.maxFps).
+    private lastFrameTime = 0
     private lastDt = INITIAL_FRAME_DELTA_MS
     private rafId = 0
     private resizeObserver: ResizeObserver | null = null
@@ -954,11 +192,11 @@ class CanvasBackground {
     private pendingCoverSrc: string | null = null
     private lastAppliedTrackId: string | null = null
 
-    // Источник палитры: 'cover' (обложка) / 'derivedColors' (JSON 127.0.0.1:2007).
+    // Источник палитры: 'cover' (обложка) / 'derivedColors' (акцентные цвета трека из player API).
     // Если usingJsonPalette=true — applyCover/loadCover игнорируются,
-    // поллер применяет палитру от derivedColors при смене track.id.
+    // TrackColorsWatcher применяет палитру от derivedColors при смене track.id.
     private usingJsonPalette = false
-    private jsonPoller: TrackJsonPoller | null = null
+    private jsonPoller: TrackColorsWatcher | null = null
     private lastJsonTrackId: string | null = null
     private lastPaletteUpdateTime: number = 0
 
@@ -990,6 +228,13 @@ class CanvasBackground {
         // --- WebGL2 canvas ---
         this.canvas = document.createElement('canvas')
         this.canvas.className = 'c2a-canvas-bg'
+        // Инлайн-позиционирование, как у bgDiv: холст должен лежать поверх
+        // подложки, даже если CSS аддона не применился.
+        Object.assign(this.canvas.style, {
+            position: 'absolute',
+            inset: '0',
+            pointerEvents: 'none',
+        } satisfies Partial<CSSStyleDeclaration>)
         // alpha:true → прозрачный очищающий цвет, чтобы фон bgDiv просвечивал;
         // premultipliedAlpha:false → straight alpha — проще математика смешивания.
         const gl = this.canvas.getContext('webgl2', {
@@ -1011,7 +256,7 @@ class CanvasBackground {
         this.gl = gl
 
         if (initialSettings) {
-            this.settings = sanitizeSettings(initialSettings)
+            this.settings = { ...DEFAULT_RUNTIME_SETTINGS, ...initialSettings }
         }
 
         if (!this.settings.enabled) {
@@ -1020,13 +265,13 @@ class CanvasBackground {
             return
         }
 
-        // Сначала вставляем bgDiv, сразу за ним — canvas.
-        this.container.insertBefore(this.canvas, this.container.firstChild)
-        this.container.insertBefore(this.bgDiv, this.canvas.nextSibling)
+        // Сначала bgDiv, сразу за ним — canvas: при равных z-index холст
+        // оказывается поверх подложки даже без styles.css.
+        this.insertLayers()
         this.container.classList.add('canvas-mode')
 
         this.initGL()
-        this.applyCanvasFilter(this.settings.filter)
+        this.applyCanvasFilter(this.effectiveFilter(this.settings))
         this.createFpsElement()
         this.resize()
         this.startAnimation()
@@ -1045,28 +290,31 @@ class CanvasBackground {
 
         log('background attached to', container)
         this.currentBlobSpeed = this.settings.blobSpeed
-        this.addon = new window.Addon('Cover2Anim')
-
-        this.addon.player.on('play', () => {
-            this.rescaleBlobSpeed(this.settings.blobSpeed)
-        })
-
-        this.addon.player.on('pause', () => {
-            this.rescaleBlobSpeed(BLOB_PAUSE_SPEED)
-            // this.testRescale()
-        })
+        this.subscribePlayer()
 
         this.isAttached = true
     }
 
-    // Тестовая функция для проверки изменения скорости блобов в реальном времени
-    private async testRescale(): Promise<void> {
-        const arr = Array.from({ length: 10000 }, () => +(Math.random() * (4 - 0.25) + 0.25).toFixed(2))
-
-        for (const newSpeedScale of arr) {
-            this.rescaleBlobSpeed(newSpeedScale)
-            await new Promise(resolve => setTimeout(resolve, 100))
+    // Play/pause: на паузе блобы плавно замедляются до BLOB_PAUSE_SPEED,
+    // при воспроизведении возвращаются к скорости из настроек.
+    private subscribePlayer(): void {
+        const onPlaying = (isPlaying: boolean): void => {
+            if (isPlaying === this.wasPlaying) return
+            this.wasPlaying = isPlaying
+            this.rescaleBlobSpeed(isPlaying ? this.settings.blobSpeed : BLOB_PAUSE_SPEED)
         }
+        this.unsubscribePlayer = player.onChange(snapshot => onPlaying(snapshot.isPlaying))
+        player
+            .getSnapshot()
+            .then(snapshot => {
+                if (this.unsubscribePlayer) onPlaying(snapshot.isPlaying)
+            })
+            .catch(err => log('subscribePlayer: снимок плеера пока недоступен', err))
+    }
+
+    // Последнее известное состояние воспроизведения (неизвестно — считаем, что играет).
+    private isPlayerPlaying(): boolean {
+        return this.wasPlaying !== false
     }
 
     // -------------------------------------------------------------------------
@@ -1152,6 +400,87 @@ class CanvasBackground {
         gl.uniform1f(this.uSaturation, BLOB_SATURATION_DEFAULT)
         gl.uniform1f(this.uHighlight, BLOB_HIGHLIGHT_DEFAULT)
         gl.useProgram(null)
+
+        this.initSilkGL()
+    }
+
+    // Программа режима «Шёлк». Собирается всегда, чтобы режим можно было
+    // переключать в настройках без пересоздания WebGL-контекста.
+    private initSilkGL(): void {
+        const gl = this.gl
+        const program = this.linkProgram(SILK_VERT_SRC, SILK_FRAG_SRC)
+        this.silkProgram = program
+
+        // Один треугольник, перекрывающий весь экран (дешевле двух треугольников quad'а).
+        const buf = gl.createBuffer()
+        if (!buf) throw new Error('gl.createBuffer() returned null')
+        this.silkBuffer = buf
+        const vao = gl.createVertexArray()
+        if (!vao) throw new Error('gl.createVertexArray() returned null')
+        this.silkVao = vao
+
+        gl.bindVertexArray(vao)
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf)
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW)
+        const aPos = gl.getAttribLocation(program, 'a_pos')
+        gl.enableVertexAttribArray(aPos)
+        gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
+        gl.bindVertexArray(null)
+        gl.bindBuffer(gl.ARRAY_BUFFER, null)
+
+        const loc = (name: string): WebGLUniformLocation => {
+            const l = gl.getUniformLocation(program, name)
+            if (!l) log(`initSilkGL: юниформ "${name}" не найден — возможно, шейдер его оптимизировал`)
+            return l!
+        }
+        this.silkU = {
+            res: loc('u_res'),
+            time: loc('u_time'),
+            mix: loc('u_mix'),
+            flow: loc('u_flow'),
+            fold: loc('u_fold'),
+            sat: loc('u_sat'),
+            lum: loc('u_lum'),
+            pal: loc('u_pal'),
+            prev: loc('u_prev'),
+        }
+    }
+
+    private linkProgram(vertSrc: string, fragSrc: string): WebGLProgram {
+        const gl = this.gl
+        const vert = this.compileShader(gl.VERTEX_SHADER, vertSrc)
+        const frag = this.compileShader(gl.FRAGMENT_SHADER, fragSrc)
+        const program = gl.createProgram()
+        if (!program) throw new Error('gl.createProgram() returned null')
+        gl.attachShader(program, vert)
+        gl.attachShader(program, frag)
+        gl.linkProgram(program)
+        gl.deleteShader(vert)
+        gl.deleteShader(frag)
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+            const info = gl.getProgramInfoLog(program)
+            gl.deleteProgram(program)
+            throw new Error(`Shader link failed: ${info}`)
+        }
+        return program
+    }
+
+    // Вставляет подложку и холст в начало контейнера в порядке bgDiv → canvas.
+    private insertLayers(): void {
+        this.container.insertBefore(this.bgDiv, this.container.firstChild)
+        this.container.insertBefore(this.canvas, this.bgDiv.nextSibling)
+    }
+
+    private get isSilk(): boolean {
+        return this.settings.renderMode === RENDER_MODE_SILK
+    }
+
+    // Итоговый CSS-фильтр холста. «Кружки» размываются на blobBlur px,
+    // «Шёлк» не размывается: blur() стёр бы складки. Пользовательский фильтр
+    // (уже без blur) добавляется в обоих режимах.
+    private effectiveFilter(settings: AddonRuntimeSettings): string {
+        const blur = settings.renderMode === RENDER_MODE_SILK || settings.blobBlur <= 0 ? '' : `blur(${settings.blobBlur}px)`
+        return [blur, settings.filter].filter(Boolean).join(' ')
     }
 
     private compileShader(type: number, src: string): WebGLShader {
@@ -1185,8 +514,8 @@ class CanvasBackground {
         this.coverObserver?.disconnect()
         window.removeEventListener('resize', this.onWindowResize)
         this.container.classList.remove('canvas-mode')
-        this.addon.player.removeAllListeners('play')
-        this.addon.player.removeAllListeners('pause')
+        this.unsubscribePlayer?.()
+        this.unsubscribePlayer = null
 
         // Освобождаем WebGL-ресурсы (одного удаления canvas недостаточно, чтобы освободить память GPU).
         if (!this.disabled) {
@@ -1194,6 +523,9 @@ class CanvasBackground {
             gl.deleteProgram(this.program)
             gl.deleteVertexArray(this.vao)
             gl.deleteBuffer(this.positionBuffer)
+            gl.deleteProgram(this.silkProgram)
+            gl.deleteVertexArray(this.silkVao)
+            gl.deleteBuffer(this.silkBuffer)
             // Явно теряем контекст — гарантирует очистку со стороны GPU.
             gl.getExtension('WEBGL_lose_context')?.loseContext()
         }
@@ -1281,8 +613,7 @@ class CanvasBackground {
 
         this.container = container
 
-        this.container.insertBefore(this.canvas, this.container.firstChild)
-        this.container.insertBefore(this.bgDiv, this.canvas.nextSibling)
+        this.insertLayers()
         this.container.classList.add('canvas-mode')
 
         if (this.fpsElement) {
@@ -1391,18 +722,13 @@ class CanvasBackground {
         log('applyPaletteFromSource: режим "cover" — observer обложки активен')
     }
 
-    // Создаёт и стартует TrackJsonPoller с колбэком applyTrackUpdate.
+    // Создаёт и стартует TrackColorsWatcher с колбэком applyTrackUpdate.
     private startJsonPoller(): void {
         if (this.jsonPoller) {
-            log('startJsonPoller: поллер уже существует, повторный запуск игнорирован')
+            log('startJsonPoller: наблюдатель цветов трека уже запущен')
             return
         }
-        this.jsonPoller = new TrackJsonPoller(
-            JSON_POLLER_URL,
-            JSON_POLLER_INTERVAL_MS,
-            update => this.applyTrackUpdate(update),
-            err => log('TrackJsonPoller.onError:', err),
-        )
+        this.jsonPoller = new TrackColorsWatcher(update => this.applyTrackUpdate(update))
         this.jsonPoller.start()
     }
 
@@ -1437,13 +763,21 @@ class CanvasBackground {
 
     private resize(): void {
         const gl = this.gl
-        const dpr = window.devicePixelRatio || 1
         const width = this.container.clientWidth || window.innerWidth
         const height = this.container.clientHeight || window.innerHeight
 
-        // Размер в физических пикселях
-        const physW = Math.round(width * dpr)
-        const physH = Math.round(height * dpr)
+        // Размер буфера рендера: CSS-размер × renderScale. DPR не учитываем —
+        // картинка всё равно размыта CSS-фильтром, а браузер растягивает маленький
+        // буфер до CSS-размера с билинейной фильтрацией. Это главная экономия GPU:
+        // при renderScale=0.35 шейдер считает ~8× меньше пикселей, чем при 1,
+        // и ~30× меньше, чем при прежнем рендере в физическом разрешении на DPR 2.
+        // «Шёлк» не размывается фильтром, и дробное растяжение маленького буфера
+        // даёт на нём ступеньки. Поэтому буфер в родном разрешении экрана, а на
+        // экранах ≥1.5× — ровно вдвое меньше, чтобы растяжение было целым.
+        const dpr = window.devicePixelRatio || 1
+        const scale = this.isSilk ? (dpr < 1.5 ? dpr : dpr / 2) : this.settings.renderScale
+        const physW = Math.max(1, Math.round(width * scale))
+        const physH = Math.max(1, Math.round(height * scale))
 
         // CSS-размеры (style.width/height) дешёвые и не влияют на WebGL-буфер —
         // обновляем их всегда, безусловно.
@@ -1479,7 +813,7 @@ class CanvasBackground {
         }
 
         // Обновляем CSS-фильтр только если он реально изменился (см. applyCanvasFilter).
-        this.applyCanvasFilter(this.settings.filter)
+        this.applyCanvasFilter(this.effectiveFilter(this.settings))
     }
 
     // -------------------------------------------------------------------------
@@ -1491,14 +825,28 @@ class CanvasBackground {
         // lastTime обнуляем, чтобы первый dt после (пере)запуска не оказался огромным
         // (время, прошедшее, пока фон был откреплён/на паузе, не должно «прыгнуть» в анимацию).
         this.lastTime = 0
+        this.lastFrameTime = 0
         const loop = (time: number): void => {
+            this.rafId = requestAnimationFrame(loop)
+            // Ограничение FPS: rAF вызывается на частоте монитора, лишние тики
+            // пропускаем без рендера. Допуск 1 мс — чтобы на 60 Гц при лимите 60
+            // не терять кадры из-за дрожания таймстемпов rAF.
+            const maxFps = this.settings.maxFps
+            if (maxFps > 0 && this.lastFrameTime !== 0) {
+                const minInterval = 1000 / maxFps
+                const elapsed = time - this.lastFrameTime
+                if (elapsed < minInterval - 1) return
+                // Привязываемся к сетке интервалов, чтобы не накапливать дрейф.
+                this.lastFrameTime = time - (elapsed % minInterval)
+            } else {
+                this.lastFrameTime = time
+            }
             const dt = this.lastTime === 0 ? 16 : time - this.lastTime
             this.lastTime = time
             this.lastDt = dt
             this.updateBlobs(dt)
             this.draw(time)
             this.tickFps(time)
-            this.rafId = requestAnimationFrame(loop)
         }
         this.rafId = requestAnimationFrame(loop)
     }
@@ -1591,8 +939,7 @@ class CanvasBackground {
         log(`created ${this.blobs.length} blobs from palette (speedScale=${speedScale})`, colors)
     }
 
-    // Публичный API (вынесен также в window.rescaleBlobSpeed(), см. bootstrap внизу
-    // файла). Плавно переводит скорость дрейфа/пульсации уже существующих блобов
+    // Публичный API (вынесен также в window.rescaleBlobSpeed(), см. main.tsx). Плавно переводит скорость дрейфа/пульсации уже существующих блобов
     // от текущего эффективного значения к newSpeedScale за durationMs миллисекунд,
     // БЕЗ пересоздания блобов: позиции, цвета, фазы и радиусы остаются прежними,
     // масштабируются только speedX/speedY/pulseSpeed.
@@ -1840,6 +1187,7 @@ class CanvasBackground {
 
     private applyPalette(colors: string[], dominant?: string, trackId?: string | null): void {
         const wasEmpty = this.blobs.length === 0
+        this.setSilkPalette(colors, wasEmpty)
         if (wasEmpty) {
             this.createBlobs(colors)
             if (trackId) this.lastAppliedTrackId = trackId
@@ -1862,6 +1210,35 @@ class CanvasBackground {
                 this.backgroundColorOffset = computeBgColorOffset(colors.length)
             }
         }
+    }
+
+    // Готовит палитру для «Шёлка»: 6 цветов, отсортированных от тёмного к светлому
+    // (шейдер проходит их как градиент). Текущий видимый цвет становится
+    // «предыдущей» палитрой, и переход идёт от него — без скачка, даже если
+    // прошлый переход ещё не закончился.
+    private setSilkPalette(colors: string[], instant: boolean): void {
+        if (colors.length === 0) return
+        const rgb: [number, number, number][] = []
+        const lifted = liftSilkPalette(colors, SILK_MIN_LIGHTNESS)
+        for (let i = 0; i < SILK_PALETTE_SIZE; i++) rgb.push(hexToRgbFloat(lifted[i % lifted.length]))
+        const luma = (c: [number, number, number]): number => c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722
+        rgb.sort((a, b) => luma(a) - luma(b))
+        const next = new Float32Array(rgb.flat())
+
+        if (instant) {
+            this.silkPal.set(next)
+            this.silkPrev.set(next)
+            this.silkMix = 1
+            return
+        }
+        if (next.every((v, i) => v === this.silkPal[i])) return
+
+        const m = this.silkMix * this.silkMix * (3 - 2 * this.silkMix)
+        for (let i = 0; i < this.silkPrev.length; i++) {
+            this.silkPrev[i] = lerp(this.silkPrev[i], this.silkPal[i], m)
+        }
+        this.silkPal.set(next)
+        this.silkMix = 0
     }
 
     // -------------------------------------------------------------------------
@@ -2006,7 +1383,7 @@ class CanvasBackground {
 
     applySettings(settings: Partial<AddonRuntimeSettings>): void {
         log('applySettings: получены новые настройки от PulseSync', settings)
-        const next = sanitizeSettings(settings)
+        const next: AddonRuntimeSettings = { ...DEFAULT_RUNTIME_SETTINGS, ...settings }
         const prev = this.settings
 
         if (this.fpsElement && next.showFps !== prev.showFps) {
@@ -2014,9 +1391,9 @@ class CanvasBackground {
             log(`applySettings: fps counter ${next.showFps ? 'shown' : 'hidden'}`)
         }
 
-        if (next.filter !== prev.filter) {
-            this.applyCanvasFilter(next.filter)
-            log(`applySettings: filter changed → ${next.filter}`)
+        if (this.effectiveFilter(next) !== this.effectiveFilter(prev)) {
+            this.applyCanvasFilter(this.effectiveFilter(next))
+            log(`applySettings: filter changed → ${this.effectiveFilter(next) || '(нет)'}`)
         }
 
         if (this.disabled && next.enabled) {
@@ -2076,16 +1453,18 @@ class CanvasBackground {
         // blobSpeed меняем «на лету» через rescaleBlobSpeed — ДО перезаписи
         // this.settings, т.к. методу нужны и старое, и новое значение.
 
-        if (
-            blobSpeedChanged &&
-            !blobCountChanged &&
-            this.blobs.length > 0 &&
-            window.pulsesyncApi?.getState()?.playerState?.status?.value !== 'paused'
-        ) {
+        if (blobSpeedChanged && !blobCountChanged && this.blobs.length > 0 && this.isPlayerPlaying()) {
             this.rescaleBlobSpeed(next.blobSpeed)
         }
 
         this.settings = next
+
+        if ((next.renderScale !== prev.renderScale || next.renderMode !== prev.renderMode) && !this.disabled) {
+            // resize() читает this.settings.renderScale, поэтому вызывается после
+            // сохранения next. Буфер пересоздаётся только при смене физического размера.
+            this.resize()
+            log(`applySettings: renderMode=${next.renderMode}, renderScale → ${next.renderScale} (буфер ${this.lastPhysWidth}x${this.lastPhysHeight})`)
+        }
 
         if (blobCountChanged && this.blobs.length > 0) {
             this.recreateBlobs()
@@ -2137,6 +1516,8 @@ class CanvasBackground {
     private updateBlobs(dt: number): void {
         this.animationTime += dt
         this.advanceSpeedTransition(dt)
+        this.silkTime += (dt / 1000) * this.currentBlobSpeed * SILK_TIME_SCALE
+        if (this.silkMix < 1) this.silkMix = Math.min(1, this.silkMix + dt / this.effectiveFadeMs)
         const width = this.container.clientWidth || window.innerWidth
         const height = this.container.clientHeight || window.innerHeight
         const fadeMs = this.effectiveFadeMs
@@ -2192,6 +1573,11 @@ class CanvasBackground {
             if (this.backgroundMix >= 1) this.backgroundColor = this.targetBackgroundColor
         }
         this.bgDiv.style.backgroundColor = this.backgroundColor
+
+        if (this.isSilk) {
+            this.drawSilk()
+            return
+        }
         // --- Очищаем WebGL-канвас в полностью прозрачный ---
         gl.clearColor(0, 0, 0, 0)
         gl.clear(gl.COLOR_BUFFER_BIT)
@@ -2259,6 +1645,28 @@ class CanvasBackground {
     // MutationObserver на обложку
     // -------------------------------------------------------------------------
 
+    // Кадр «Шёлка»: один полноэкранный треугольник, непрозрачный, без смешивания.
+    private drawSilk(): void {
+        const gl = this.gl
+        const u = this.silkU
+        const s = this.settings
+        gl.disable(gl.BLEND)
+        gl.useProgram(this.silkProgram)
+        gl.bindVertexArray(this.silkVao)
+        gl.uniform2f(u.res, this.canvas.width, this.canvas.height)
+        gl.uniform1f(u.time, this.silkTime)
+        gl.uniform1f(u.mix, this.silkMix)
+        gl.uniform1f(u.flow, s.silkFlow)
+        gl.uniform1f(u.fold, s.silkFolds)
+        gl.uniform1f(u.sat, s.silkSaturation)
+        gl.uniform1f(u.lum, s.silkBrightness)
+        gl.uniform3fv(u.pal, this.silkPal)
+        gl.uniform3fv(u.prev, this.silkPrev)
+        gl.drawArrays(gl.TRIANGLES, 0, 3)
+        gl.bindVertexArray(null)
+        gl.useProgram(null)
+    }
+
     private observeCover(): void {
         if (typeof MutationObserver !== 'undefined') {
             const modal = this.container.matches(MODAL_SELECTOR) ? this.container : this.container.querySelector(MODAL_SELECTOR)
@@ -2297,161 +1705,4 @@ class CanvasBackground {
             log('observeCover: MutationObserver unavailable')
         }
     }
-}
-// ---------------------------------------------------------------------------
-// Bootstrap (точка входа)
-// ---------------------------------------------------------------------------
-
-declare global {
-    interface Window {
-        // Публичный API: плавно меняет скорость дрейфа/пульсации блобов текущего
-        // фона. durationMs необязателен (по умолчанию DEFAULT_BLOB_SPEED_TRANSITION_MS,
-        // 0 — мгновенное применение без перехода).
-        rescaleBlobSpeed?: (newSpeedScale: number, durationMs?: number) => void
-    }
-}
-
-let backgroundInstance: CanvasBackground | null = null
-let retryTimer: number | null = null
-let retriesLeft = MAX_RETRIES
-
-// Экспонируем rescaleBlobSpeed() наружу как window.rescaleBlobSpeed(), чтобы им
-// можно было пользоваться извне аддона (консоль, другие скрипты и т.д.).
-// Делегирует текущему живому экземпляру фона, если он есть.
-window.rescaleBlobSpeed = (newSpeedScale: number, durationMs?: number): void => {
-    if (!backgroundInstance) {
-        log('window.rescaleBlobSpeed: экземпляр фона ещё не создан, вызов проигнорирован')
-        return
-    }
-    backgroundInstance.rescaleBlobSpeed(newSpeedScale, durationMs)
-}
-
-function clearRetry(): void {
-    if (retryTimer !== null) {
-        window.clearTimeout(retryTimer)
-        retryTimer = null
-        log('clearRetry: таймер повторной попытки отменён')
-    }
-}
-
-// Инициализирует фон ОДИН раз за сессию (первый WebGL2-контекст, шейдеры, блобы).
-// При повторных вызовах, если экземпляр уже существует, а модалка найдена —
-// просто переприкрепляет уже готовый canvas (attach()), не трогая WebGL-ресурсы.
-function ensureBackground(): void {
-    const container = document.querySelector(MODAL_SELECTOR) as HTMLElement | null
-    if (!container) {
-        if (retriesLeft <= 0) {
-            log(`ensureBackground: modal not found after ${MAX_RETRIES} retries, giving up`)
-            return
-        }
-        retriesLeft -= 1
-        log(`ensureBackground: modal not found, retry in ${RETRY_DELAY_MS}ms (left: ${retriesLeft})`)
-        clearRetry()
-        retryTimer = window.setTimeout(() => {
-            retryTimer = null
-            ensureBackground()
-        }, RETRY_DELAY_MS)
-        return
-    }
-    try {
-        if (!backgroundInstance) {
-            const runtime = readRuntimeSettings()
-            log(`ensureBackground: первичная инициализация фона за сессию (${describeRuntimeSettings(runtime)})`)
-            backgroundInstance = new CanvasBackground(container, runtime)
-        } else if (backgroundInstance.currentContainer() !== container) {
-            log('ensureBackground: canvas уже существует — переиспользуем его через attach()')
-            backgroundInstance.attach(container)
-        }
-        clearRetry()
-        retriesLeft = MAX_RETRIES
-    } catch (err) {
-        error('failed to start background', err)
-    }
-}
-
-function reconcileBackground(): void {
-    log('reconcileBackground: проверка состояния текущего фона')
-    const container = document.querySelector(MODAL_SELECTOR) as HTMLElement | null
-
-    if (!container) {
-        // Модалка полноэкранного плеера закрыта. Не уничтожаем фон — открепляем
-        // его (canvas/WebGL-контекст/блобы остаются в памяти, rAF-цикл встаёт на
-        // паузу), чтобы вернуть его мгновенно при следующем открытии.
-        if (backgroundInstance?.isCurrentlyAttached()) {
-            log('reconcileBackground: модалка закрыта — detach() (ресурсы фона сохранены)')
-            backgroundInstance.detach()
-        }
-        return
-    }
-
-    if (!backgroundInstance || !backgroundInstance.isCurrentlyAttached() || backgroundInstance.currentContainer() !== container) {
-        log('reconcileBackground: модалка открыта — ensureBackground()/attach() к ней')
-        ensureBackground()
-        return
-    }
-
-    log('reconcileBackground: фон уже прикреплён к текущей модалке, запрашиваем обновление палитры')
-    backgroundInstance.requestPaletteRefresh()
-}
-
-function thisOrDescendantMatches(node: Node, selector: string): boolean {
-    if (!(node instanceof Element)) return false
-    if (node.matches(selector)) return true
-    return node.querySelector(selector) !== null
-}
-
-function anyAddedNodeMatches(nodes: NodeList, selector: string): boolean {
-    for (const node of Array.from(nodes)) {
-        if (node instanceof Element && node.matches(selector)) return true
-    }
-    return false
-}
-
-function watchModal(): void {
-    const settingsStore = getAddonSettings(addonConfig.name)
-    settingsStore.onChange(nextSettings => {
-        const runtime = buildRuntimeSettingsFromStore(nextSettings)
-        log(`settings changed: ${describeRuntimeSettings(runtime)}`)
-        backgroundInstance?.applySettings(runtime)
-    })
-
-    ensureBackground()
-
-    const observer = new MutationObserver(records => {
-        debug(`modal watcher: получено ${records.length} записей childList-мутаций из document.body`)
-        for (const record of records) {
-            if (record.type !== 'childList') continue
-            const interesting =
-                thisOrDescendantMatches(record.target, MODAL_SELECTOR) ||
-                thisOrDescendantMatches(record.target, COVER_SELECTOR) ||
-                anyAddedNodeMatches(record.addedNodes, MODAL_SELECTOR) ||
-                anyAddedNodeMatches(record.addedNodes, COVER_SELECTOR)
-            if (interesting) {
-                debug('modal watcher: обнаружено релевантное изменение DOM (модалка/обложка), вызываем reconcileBackground()')
-                if (retryTimer === null) reconcileBackground()
-                return
-            }
-        }
-    })
-
-    const observeRoot = (): void => {
-        const target = document.body ?? document.documentElement
-        if (target) {
-            observer.observe(target, { childList: true, subtree: true })
-            log('modal watcher started')
-        }
-    }
-
-    if (document.body) {
-        observeRoot()
-    } else {
-        document.addEventListener('DOMContentLoaded', observeRoot, { once: true })
-    }
-}
-log('addon loaded')
-
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', watchModal, { once: true })
-} else {
-    watchModal()
 }

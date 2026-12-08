@@ -3,8 +3,6 @@
 // (число blob'ов, скорость анимации, размеры текстур, шаги сэмплирования и т.д.)
 // без необходимости лезть в логику CanvasBackground.
 
-import { constants } from 'node:quic'
-
 // --- DOM-селекторы модалки полноэкранного плеера ---
 const MODAL_SELECTOR = 'div[data-test-id="FULLSCREEN_PLAYER_MODAL"]'
 const POSTER_CONTENT_SELECTOR = '[data-test-id="FULLSCREEN_PLAYER_POSTER_CONTENT"]'
@@ -18,13 +16,14 @@ const INITIAL_BACKGROUND_COLOR = '#000000'
 
 // --- Тайминги ---
 // Время (мс) полного бленда палитры blob'ов и фона при смене обложки.
-const PALETTE_FADE_MS = 1800
-// Допустимый диапазон slider'а в UI PulseSync (handleEvents.json → paletteFadeMs: min=0, max=5000).
+const PALETTE_FADE_MS = 2200
+// Допустимый диапазон слайдера в настройках (settings.ts → paletteFadeMs).
 const PALETTE_FADE_MS_MIN = 0
 const PALETTE_FADE_MS_MAX = 5000
-// Допустимый диапазон slider'а в UI PulseSync (handleEvents.json → paletteBlendSpeed: min=0.5, max=3).
+// Допустимый диапазон слайдера в настройках (settings.ts → paletteBlendSpeed).
 const PALETTE_BLEND_SPEED_MIN = 0.5
 const PALETTE_BLEND_SPEED_MAX = 3
+const PALETTE_BLEND_SPEED_DEFAULT = 1.3
 
 // Начальное значение lastDt для первого кадра RAF, пока time ещё не накоплен.
 const INITIAL_FRAME_DELTA_MS = 16
@@ -127,6 +126,20 @@ const BLOB_HIGHLIGHT_MAX = 1
 // Скорость блобов
 const BLOB_SPEED_MIN = 0.25
 const BLOB_SPEED_MAX = 4
+const BLOB_SPEED_DEFAULT = 1.25
+
+// --- Производительность ---
+// Доля разрешения, в которой рендерится canvas, относительно CSS-размера.
+// Картинка всё равно размывается CSS-фильтром blur(), поэтому рендер в 1/3
+// разрешения визуально неотличим, а пикселей шейдеру нужно в ~10–20 раз меньше.
+const RENDER_SCALE_DEFAULT = 0.35
+const RENDER_SCALE_MIN = 0.1
+const RENDER_SCALE_MAX = 1
+// Ограничение частоты кадров. Блобы движутся медленно — 30 fps хватает
+// для плавности, а без лимита rAF крутится на частоте монитора (144+ Гц).
+const MAX_FPS_DEFAULT = 30
+const MAX_FPS_MIN = 0
+const MAX_FPS_MAX = 240
 
 // --- Blob'ы: волна бленда палитры ---
 // colorOffset распределяет старт бленда по blob'ам: colorOffset = (i / count) * WAVE_SPREAD.
@@ -146,6 +159,16 @@ const CANVAS_ROTATION_RAD_PER_MS = 0.00001
 const BLUR_DESKTOP_PX = 100
 const BLUR_MOBILE_PX = 70
 
+// Размытие режима «Кружки» (px), отдельная настройка. В «Шёлке» не применяется.
+const BLOB_BLUR_DEFAULT = 80
+const BLOB_BLUR_MIN = 0
+const BLOB_BLUR_MAX = 200
+
+// Дополнительный CSS-фильтр по умолчанию. blur() и drop-shadow() из него
+// вырезаются: размытием управляет BLOB_BLUR_*.
+const DEFAULT_FILTER = 'saturate(1.2) contrast(1.05)'
+const EMPTY_FILTER_FALLBACK = ''
+
 // --- Извлечение палитры из обложки ---
 // Если у HTMLImageElement ещё нет naturalWidth/Height (не загрузилась) —
 // используем этот размер как fallback для createImageData.
@@ -164,27 +187,56 @@ const CLUSTER_MERGE_RGB_DIST = 70
 const EXTRACTED_PALETTE_SIZE = 6
 
 // --- Источник палитры ---
-//   'cover'         — текущее поведение, 6 цветов извлекаются из PNG-обложки.
+//   'cover'         — 6 цветов извлекаются из обложки.
 //   'derivedColors' — 4 цвета из track.derivedColors (accent, waveText, miniPlayer, average),
 //                     дополняются до 6 повтором первых двух.
 //   'mixed'         — HSL-блендинг: 4 derived-цвета усредняются с 2 топовыми цветами обложки
-//                     в HSL-пространстве (50/50), итого 6 уникальных цветов.
-const PALETTE_SOURCE_COVER = '0' as const
-const PALETTE_SOURCE_DERIVED = '1' as const
-const PALETTE_SOURCE_MIXED = '2' as const
+//                     (50/50), итого 6 цветов.
+const PALETTE_SOURCE_COVER = 'cover' as const
+const PALETTE_SOURCE_DERIVED = 'derivedColors' as const
+const PALETTE_SOURCE_MIXED = 'mixed' as const
 
-const PALETTE_SOURCE_VALUES = [PALETTE_SOURCE_COVER, PALETTE_SOURCE_DERIVED, PALETTE_SOURCE_MIXED] as const
+type PaletteSource = typeof PALETTE_SOURCE_COVER | typeof PALETTE_SOURCE_DERIVED | typeof PALETTE_SOURCE_MIXED
 
-type PaletteSource = (typeof PALETTE_SOURCE_VALUES)[number]
-const PALETTE_SOURCE_DEFAULT: PaletteSource = PALETTE_SOURCE_COVER
+// --- Режим рендера фона ---
+//   'blobs' — легаси: 40–80 круглых блобов, мягкость даёт CSS-фильтр blur().
+//   'silk'  — один полноэкранный проход: цвета обложки текут лентами ткани
+//             со складками и бликами. CSS-фильтр и renderScale не используются.
+const RENDER_MODE_BLOBS = 'blobs' as const
+const RENDER_MODE_SILK = 'silk' as const
+type RenderMode = typeof RENDER_MODE_BLOBS | typeof RENDER_MODE_SILK
+const RENDER_MODE_DEFAULT: RenderMode = RENDER_MODE_BLOBS
 
-// URL локального сервера, отдающего JSON текущего трека Яндекс Музыки (fallback для pulsesyncApi).
-const JSON_POLLER_URL = 'http://127.0.0.1:2007/get_track'
-// Период опроса JSON-эндпоинта. 2.5 с — баланс между свежестью и нагрузкой.
-const JSON_POLLER_INTERVAL_MS = 2500
+// --- Шёлк ---
+// Глубина складок: 0 — плоский перелив цветов, 1 — глубокие складки с бликами.
+const SILK_FOLDS_DEFAULT = 0.85
+const SILK_FOLDS_MIN = 0
+const SILK_FOLDS_MAX = 1
+// Параметры перенесены из демки: те же диапазоны и значения по умолчанию.
+// Течение: скорость, с которой меняется рисунок складок.
+const SILK_FLOW_DEFAULT = 0.5
+const SILK_FLOW_MIN = 0
+const SILK_FLOW_MAX = 1
+const SILK_SATURATION_DEFAULT = 1.15
+const SILK_SATURATION_MIN = 0.6
+const SILK_SATURATION_MAX = 1.6
+const SILK_BRIGHTNESS_DEFAULT = 0.8
+const SILK_BRIGHTNESS_MIN = 0.3
+const SILK_BRIGHTNESS_MAX = 1.1
+// Минимальная яркость (HSL L) цветов палитры «Шёлка». Без неё чёрные контуры
+// обложки становятся нижней ступенью градиента, и в ткани появляются провалы
+// в чёрный. Почти бесцветные тёмные цвета ещё и окрашиваются (см. liftSilkPalette).
+const SILK_MIN_LIGHTNESS = 0.24
+// Сколько цветов палитры принимает шейдер (u_pal[6]).
+const SILK_PALETTE_SIZE = 6
+// Скорость времени шейдера при blobSpeed = 1. Подобрана так, чтобы при скорости
+// по умолчанию ткань текла так же спокойно, как в прототипе.
+const SILK_TIME_SCALE = 0.8
 
 // --- Логирование ---
 const LOG_PREFIX = '[Cover2Anim]'
+
+export type { PaletteSource, RenderMode }
 
 export {
     BLOB_COUNT_DIVISOR_PX,
@@ -247,12 +299,39 @@ export {
     BLOB_HIGHLIGHT_DEFAULT,
     BLOB_HIGHLIGHT_MIN,
     BLOB_HIGHLIGHT_MAX,
-    JSON_POLLER_INTERVAL_MS,
-    JSON_POLLER_URL,
     PALETTE_SOURCE_COVER,
-    PALETTE_SOURCE_DEFAULT,
     PALETTE_SOURCE_DERIVED,
     PALETTE_SOURCE_MIXED,
-    PALETTE_SOURCE_VALUES,
     BLOB_PAUSE_SPEED,
+    BLOB_SPEED_DEFAULT,
+    PALETTE_BLEND_SPEED_DEFAULT,
+    DEFAULT_FILTER,
+    EMPTY_FILTER_FALLBACK,
+    RENDER_SCALE_DEFAULT,
+    RENDER_SCALE_MIN,
+    RENDER_SCALE_MAX,
+    MAX_FPS_DEFAULT,
+    MAX_FPS_MIN,
+    MAX_FPS_MAX,
+    RENDER_MODE_BLOBS,
+    RENDER_MODE_SILK,
+    RENDER_MODE_DEFAULT,
+    SILK_FOLDS_DEFAULT,
+    SILK_FOLDS_MIN,
+    SILK_FOLDS_MAX,
+    SILK_FLOW_DEFAULT,
+    SILK_FLOW_MIN,
+    SILK_FLOW_MAX,
+    SILK_SATURATION_DEFAULT,
+    SILK_SATURATION_MIN,
+    SILK_SATURATION_MAX,
+    SILK_BRIGHTNESS_DEFAULT,
+    SILK_BRIGHTNESS_MIN,
+    SILK_BRIGHTNESS_MAX,
+    BLOB_BLUR_DEFAULT,
+    BLOB_BLUR_MIN,
+    BLOB_BLUR_MAX,
+    SILK_PALETTE_SIZE,
+    SILK_MIN_LIGHTNESS,
+    SILK_TIME_SCALE,
 }

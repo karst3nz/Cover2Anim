@@ -5,15 +5,15 @@ declare const addonConfig: {
     description: string
     version: string
     author: string | string[]
-    type: 'script' | 'theme' | 'library' | string
+    type: 'web-addon' | 'script' | 'theme' | 'library' | string
     image: string
     banner: string
     libraryLogo: string
     tags: string[]
-    conflictsWith: string[]
     dependencies: string[]
     allowedUrls: string[]
     supportedVersions: string[]
+    cssScope?: 'addon' | 'global'
 }
 
 export default addonConfig
