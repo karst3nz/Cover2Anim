@@ -4,7 +4,8 @@ import { defineAddon, type AddonApi } from '@pulsesync/addon-sdk'
 
 import addonConfig from '../addon.config.mjs'
 import { CanvasBackground } from './background'
-import { COVER_SELECTOR, MAX_RETRIES, MODAL_SELECTOR, RETRY_DELAY_MS } from './constants'
+import { installDebugConsole } from './debug'
+import { MAX_RETRIES, MODAL_SELECTOR, RECONCILE_THROTTLE_MS, RETRY_DELAY_MS } from './constants'
 import { debug, error, log } from './log'
 import { describeRuntimeSettings, readRuntimeSettings } from './runtimeSettings'
 import { settings } from './settings'
@@ -15,18 +16,6 @@ declare global {
         // durationMs необязателен, 0 — мгновенно.
         rescaleBlobSpeed?: (newSpeedScale: number, durationMs?: number) => void
     }
-}
-
-function thisOrDescendantMatches(node: Node, selector: string): boolean {
-    if (!(node instanceof Element)) return false
-    return node.matches(selector) || node.querySelector(selector) !== null
-}
-
-function anyAddedNodeMatches(nodes: NodeList, selector: string): boolean {
-    for (const node of Array.from(nodes)) {
-        if (node instanceof Element && node.matches(selector)) return true
-    }
-    return false
 }
 
 // Следит за модалкой полноэкранного плеера и держит в ней фон.
@@ -114,29 +103,39 @@ function startBackground(api: AddonApi): void {
         background.rescaleBlobSpeed(newSpeedScale, durationMs)
     }
 
+    // Яндекс Музыка меняет DOM постоянно (таймеры, тексты песен, списки), и
+    // мутаций бывает много за кадр. Раньше на каждую запись делался
+    // querySelector по поддереву — это заметно ело кадры. Теперь записи
+    // только отмечаются, а одна проверка модалки и обложки выполняется не
+    // чаще раза в RECONCILE_THROTTLE_MS.
+    let reconcileTimer: number | null = null
     const observer = new MutationObserver(records => {
+        if (reconcileTimer !== null) return
+        let structural = false
         for (const record of records) {
-            if (record.type !== 'childList') continue
-            const relevant =
-                thisOrDescendantMatches(record.target, MODAL_SELECTOR) ||
-                thisOrDescendantMatches(record.target, COVER_SELECTOR) ||
-                anyAddedNodeMatches(record.addedNodes, MODAL_SELECTOR) ||
-                anyAddedNodeMatches(record.addedNodes, COVER_SELECTOR) ||
-                // Модалку убрали из DOM — нужно открепить фон.
-                (background?.isCurrentlyAttached() === true && !document.querySelector(MODAL_SELECTOR))
-            if (relevant) {
-                if (cancelRetry === null) reconcileBackground()
-                return
+            if (record.addedNodes.length > 0 || record.removedNodes.length > 0) {
+                structural = true
+                break
             }
         }
+        if (!structural) return
+        reconcileTimer = window.setTimeout(() => {
+            reconcileTimer = null
+            if (cancelRetry === null) reconcileBackground()
+        }, RECONCILE_THROTTLE_MS)
     })
     observer.observe(document.body ?? document.documentElement, { childList: true, subtree: true })
     log('слежение за полноэкранным плеером запущено')
+
+    // Команды отладки в консоли DevTools: c2a.help(), c2a.trace() и др.
+    const removeDebugConsole = installDebugConsole(() => background)
 
     ensureBackground()
 
     api.onCleanup(() => {
         observer.disconnect()
+        removeDebugConsole()
+        if (reconcileTimer !== null) window.clearTimeout(reconcileTimer)
         clearRetry()
         background?.destroy()
         background = null

@@ -1,157 +1,233 @@
 import { player } from '@pulsesync/addon-sdk'
 
+import { expandDerivedPalette, lerp, mixDerivedWithCover } from './colors'
 import {
-    blendHex,
-    computeBgColorOffset,
-    dominantBgFromPalette,
-    expandDerivedPalette,
-    hexToRgb,
-    hexToRgbFloat,
-    lerp,
-    liftSilkPalette,
-    mixDerivedWithCover,
-    rgbToHex,
-} from './colors'
-import {
-    BLOB_COUNT_DIVISOR_PX,
-    BLOB_FLOW_DEFAULT,
-    BLOB_HIGHLIGHT_DEFAULT,
-    BLOB_ORBIT_MAX,
-    BLOB_ORBIT_MIN,
     BLOB_PAUSE_SPEED,
-    BLOB_PULSE_AMPLITUDE,
-    BLOB_RADIUS_INITIAL,
-    BLOB_RADIUS_MAX,
-    BLOB_RADIUS_MIN,
-    BLOB_SATURATION_DEFAULT,
-    BLOB_SPEED_DRIFT_MAX,
-    BLOB_SPEED_DRIFT_MIN,
-    BLOB_SPEED_PULSE_MAX,
-    BLOB_SPEED_PULSE_MIN,
-    BLOB_WARP_DEFAULT,
-    CANVAS_ROTATION_RAD_PER_MS,
-    CLUSTER_MERGE_RGB_DIST,
     COVER_DEBOUNCE_MS,
-    COVER_DEFAULT_SIZE_PX,
-    COVER_SAMPLE_TARGET_COUNT,
     COVER_SELECTOR,
-    EXTRACTED_PALETTE_SIZE,
     FALLBACK_PALETTE,
     FPS_UPDATE_INTERVAL_MS,
-    INITIAL_BACKGROUND_COLOR,
-    INITIAL_FRAME_DELTA_MS,
-    MOBILE_BREAKPOINT_PX,
     MODAL_SELECTOR,
     PALETTE_SOURCE_COVER,
     PALETTE_SOURCE_DERIVED,
     PALETTE_SOURCE_MIXED,
-    PALETTE_WAVE_SPREAD,
     POSTER_CONTENT_SELECTOR,
-    RENDER_MODE_SILK,
-    SILK_MIN_LIGHTNESS,
     SILK_PALETTE_SIZE,
     SILK_TIME_SCALE,
+    RHYTHM_FLOW_DOWN,
+    RHYTHM_FLOW_UP,
+    RHYTHM_SILK_SPREAD_FOLD,
+    RHYTHM_HAT_DECAY_MS,
+    RHYTHM_HAT_FOLD,
+    RHYTHM_KICK_SURGE,
+    RHYTHM_ONSET_SHIFT,
+    RHYTHM_RIPPLE_AMP,
+    RHYTHM_RIPPLE_LIFE,
+    RHYTHM_RIPPLE_SPEED,
+    RHYTHM_SHIFT_MS,
+    CENTER_SMOOTH_MS,
+    AUTO_RES_COOLDOWN_MS,
+    AUTO_RES_DOWN_RATIO,
+    AUTO_RES_MIN_GAIN,
+    AUTO_RES_UNLIMITED_TARGET,
+    REFRESH_TARGET_RATIO,
+    REFRESH_SAMPLES,
+    RAF_PAUSE_MS,
+    MAX_FRAME_DT_MS,
+    FRAME_TOLERANCE_SHARE,
+    AUTO_RES_UP_RATIO,
+    AUTO_RES_UP_WINDOWS,
+    AUTO_RES_WINDOW_MS,
+    COVER_RECT_INTERVAL_MS,
+    SWIRL_FADE_SHARE,
+    RHYTHM_TONE_SAT,
+    FX_BRIGHTNESS_GAIN,
+    FX_FOLDS_GAIN,
+    FX_GLOSS_GAIN,
+    FX_HUE_GAIN,
+    FX_TWIST_GAIN,
+    INACTIVE_FPS_THRESHOLD,
+    INACTIVE_WINDOW_MS,
+    INACTIVE_GPU_BOUND_SHARE,
 } from './constants'
-import { debug, log } from './log'
-import { clampNumber, DEFAULT_RUNTIME_SETTINGS, type AddonRuntimeSettings } from './runtimeSettings'
-import { FRAG_SRC, SILK_FRAG_SRC, SILK_VERT_SRC, VERT_SRC } from './shaders'
+import { COVER_SAMPLE_SIDE, extractAccentPalette, type AccentDebug, type CoverPalette } from './palette'
+import { RenderTrace, type TraceFrame, type TraceReport } from './trace'
+import { emptyFxRecord, FX_SOURCES, type FxLevelEffect, type MusicDrive } from './musicFx'
+import { RhythmLink } from './rhythm'
+import { prepareSilkPalette } from './silkPalette'
+import { log } from './log'
+import {
+    clampNumber,
+    compileFilter,
+    DEFAULT_RUNTIME_SETTINGS,
+    type AddonRuntimeSettings,
+    type CompiledFilter,
+    type SilkResolution,
+} from './runtimeSettings'
+import { FIELD_DOWNSCALE, SILK_FIELD_FRAG_SRC, SILK_FRAG_SRC, SILK_SHADE_FRAG_SRC, SILK_VERT_SRC } from './shaders'
 import { TrackColorsWatcher, type TrackUpdate } from './trackColors'
 
-// Длительность плавного перехода скорости блобов «по умолчанию», если вызывающий
-// код (в т.ч. window.rescaleBlobSpeed()) не указал свою durationMs.
-const DEFAULT_BLOB_SPEED_TRANSITION_MS = 1000
+// Имена юниформов шейдеров «Шёлка» (ключ — короткое имя, значение — имя в GLSL).
+const SILK_UNIFORMS = {
+    res: 'u_res',
+    fieldRes: 'u_fieldRes',
+    time: 'u_time',
+    mix: 'u_mix',
+    flow: 'u_flow',
+    fold: 'u_fold',
+    sat: 'u_sat',
+    lum: 'u_lum',
+    scale: 'u_scale',
+    gloss: 'u_gloss',
+    spread: 'u_spread',
+    ripples: 'u_ripples',
+    hat: 'u_hat',
+    shift: 'u_shift',
+    swirl: 'u_swirl',
+    center: 'u_center',
+    post: 'u_post',
+    postOffset: 'u_postOffset',
+    dir: 'u_dir',
+    hue: 'u_hue',
+    dither: 'u_dither',
+    pal: 'u_pal',
+    prev: 'u_prev',
+    stops: 'u_stops',
+    prevStops: 'u_prevStops',
+} as const
+type SilkUniforms = Record<keyof typeof SILK_UNIFORMS, WebGLUniformLocation | null>
 
-// Blob больше не хранит canvas-текстуры — смешивание цветов выполняется
-// полностью во фрагментном шейдере через u_prevColor / u_color / u_blendT.
-type Blob = {
-    color: string // текущий «от»-цвет (hex) — начало перехода
-    targetColor: string // «к»-цвет (hex) — конец перехода
-    baseX: number
-    baseY: number
-    radius: number
-    currentRadius: number
-    orbitX: number
-    orbitY: number
-    phaseX: number
-    phaseY: number
-    speedX: number
-    speedY: number
-    pulsePhase: number
-    pulseSpeed: number
-    colorMix: number // 0→1, прогресс текущего перехода цвета
-    colorOffset: number // сдвиг фазы для волнового перехода
-}
+// Длительность плавного перехода скорости анимации «по умолчанию», если вызывающий
+// код (в т.ч. window.rescaleBlobSpeed()) не указал свою durationMs.
+const DEFAULT_SPEED_TRANSITION_MS = 1000
 
 // ---------------------------------------------------------------------------
 // CanvasBackground
 // ---------------------------------------------------------------------------
+
+// Сколько волн снейра может идти одновременно (размер массива u_ripples в шейдере).
+const RIPPLE_SLOTS = 3
 
 export class CanvasBackground {
     private container: HTMLElement
     private readonly canvas: HTMLCanvasElement
     private readonly gl: WebGL2RenderingContext
 
-    // WebGL-ресурсы — инициализируются в initGL(), освобождаются в destroy().
-    private program!: WebGLProgram
-    private vao!: WebGLVertexArrayObject
-    private positionBuffer!: WebGLBuffer
-
-    // Локации юниформов (кэшируются после линковки программы).
-    // «Шейдерные» юниформы (uWarp / uFlow / uSaturation / uHighlight) обновляются
-    // «на лету» из applySettings() — без перекомпиляции шейдера и без recreateBlobs().
-    private uResolution!: WebGLUniformLocation
-    private uRotation!: WebGLUniformLocation
-    private uBlobCenter!: WebGLUniformLocation
-    private uBlobRadius!: WebGLUniformLocation
-    private uColor!: WebGLUniformLocation
-    private uPrevColor!: WebGLUniformLocation
-    private uBlendT!: WebGLUniformLocation
-    private uTime!: WebGLUniformLocation
-    private uAspect!: WebGLUniformLocation
-    private uWarp!: WebGLUniformLocation
-    private uFlow!: WebGLUniformLocation
-    private uSaturation!: WebGLUniformLocation
-    private uHighlight!: WebGLUniformLocation
-
-    // Режим «Шёлк»: отдельная программа с полноэкранным треугольником.
-    // Блобы при этом продолжают считаться на CPU (это дёшево), чтобы при
-    // переключении обратно на кружки фон продолжился с того же состояния.
+    // WebGL-ресурсы «Шёлка» — полноэкранный треугольник; создаются в initGL(),
+    // освобождаются в destroy().
     private silkProgram!: WebGLProgram
     private silkVao!: WebGLVertexArrayObject
     private silkBuffer!: WebGLBuffer
-    private silkU!: Record<'res' | 'time' | 'mix' | 'flow' | 'fold' | 'sat' | 'lum' | 'pal' | 'prev', WebGLUniformLocation>
+    // Локации юниформов основной программы и программы полей (двухпроходный
+    // режим). null — юниформ в этой программе не используется; gl.uniform*
+    // с null ничего не делает.
+    private silkU!: SilkUniforms
+    private fieldU: SilkUniforms | null = null
+    // Двухпроходный режим: поля шума считаются в уменьшенную float-текстуру
+    // (см. shaders.ts). null — однопроходный режим.
+    private fieldProgram: WebGLProgram | null = null
+    private fieldTexture: WebGLTexture | null = null
+    private fieldFramebuffer: WebGLFramebuffer | null = null
+    private fieldWidth = 0
+    private fieldHeight = 0
     // Палитры шейдера: 6 цветов × RGB, от тёмного к светлому.
     private silkPal = new Float32Array(SILK_PALETTE_SIZE * 3)
     private silkPrev = new Float32Array(SILK_PALETTE_SIZE * 3)
+    // Позиции цветов палитры на градиенте [0..1] (по доле площади на обложке).
+    // Пары (граница полосы, полуширина перехода) — см. prepareSilkPalette.
+    private silkStops = new Float32Array(SILK_PALETTE_SIZE * 2)
+    private silkPrevStops = new Float32Array(SILK_PALETTE_SIZE * 2)
     private silkMix = 1
+    // Палитры менялись с последней загрузки в GPU. Значения юниформов хранятся
+    // в программе, поэтому 36 чисел палитр грузятся только при смене трека,
+    // а не каждый кадр.
+    private paletteDirty = true
     // Время ткани в секундах: копится с учётом скорости и паузы, поэтому
     // замедление на паузе не даёт рывка, в отличие от умножения общего времени.
     private silkTime = 0
 
-    // Фоновый <div>, рендерящийся ПОД прозрачным WebGL-канвасом.
-    // Переходы цвета фона применяются здесь, чтобы CSS-blur на canvas
-    // размывал только блобы, но не фоновую заливку.
-    private bgDiv: HTMLDivElement
+    // Реакция на музыку: данные Yandex Rhythm, сглаженные по кадрам фона.
+    private readonly rhythm = new RhythmLink()
+    private readonly silentDrive: MusicDrive = { level: emptyFxRecord(), hits: emptyFxRecord() }
+    // Данные Rhythm последнего кадра (для трассировки).
+    private lastDrive: MusicDrive | null = null
+    // Уровневые эффекты этого кадра: сумма уровень × сила всех источников,
+    // направленных в эффект (см. advanceMusicFx).
+    private readonly fxLevel: Record<FxLevelEffect, number> = {
+        melt: 0,
+        speed: 0,
+        surge: 0,
+        saturation: 0,
+        brightness: 0,
+        folds: 0,
+        gloss: 0,
+        hue: 0,
+        twist: 0,
+    }
+    // Ударные эффекты.
+    // Волна от обложки: возраст в секундах и сила (не больше RIPPLE_SLOTS волн).
+    private ripples: { age: number; amp: number }[] = []
+    // Дрожь складок: затухающая сила и случайная фаза последнего удара.
+    private hat = 0
+    private hatSeed = 0
+    // Перетекание цветов: сдвиг по градиенту (сглаженный и целевой), по модулю 2.
+    private colorShift = 0
+    private colorShiftTarget = 0
+    // Смена трека → водоворот: прогресс 0..1 (1 — не идёт). Палитра нового
+    // трека ждёт пика закрутки в swirlPending и применяется на пике.
+    private swirlT = 1
+    private swirlPeakDone = true
+    private swirlPending: { colors: string[]; weights: number[] } | null = null
+    // Своя длительность перехода палитры (мс) для смены цветов на пике водоворота.
+    private fadeOverrideMs: number | null = null
+    // Центр эффектов — центр обложки на экране, в координатах буфера (0..1, y вверх).
+    private centerX = 0.5
+    private centerY = 0.5
+    private centerTargetX = 0.5
+    private centerTargetY = 0.5
+    private coverRectElapsed = Infinity
+    private coverRectPending = false
+    private coverElement: HTMLImageElement | null = null
+    // Фильтр из настроек: цветовая матрица для шейдера и остаток для CSS.
+    private compiledFilter: CompiledFilter = compileFilter('')
+    // Множители насыщенности и яркости от уровневых эффектов.
+    private toneSat = 1
+    private lumBoost = 1
+    private readonly rippleUniform = new Float32Array(RIPPLE_SLOTS * 2)
 
-    private blobs: Blob[] = []
-    private currentBlobSpeed = 0
+    // Текущая скорость анимации (множитель времени ткани). Плавно меняется
+    // через rescaleBlobSpeed(): на паузе замедляется, в настройках — по слайдеру.
+    private currentSpeed = 0
 
-    // Состояние плавного перехода currentBlobSpeed → speedTransitionTo, запущенного
-    // публичным rescaleBlobSpeed(). Прогрессируется каждый кадр в updateBlobs().
+    // Состояние плавного перехода currentSpeed → speedTransitionTo, запущенного
+    // публичным rescaleBlobSpeed(). Прогрессируется каждый кадр в update().
     private speedTransitionActive = false
     private speedTransitionFrom = 0
     private speedTransitionTo = 0
     private speedTransitionElapsedMs = 0
     private speedTransitionDurationMs = 0
 
-    // Отписка от снимков плеера (play/pause → скорость блобов).
+    // Отписка от снимков плеера (play/pause → скорость анимации).
     private unsubscribePlayer: (() => void) | null = null
     private wasPlaying: boolean | null = null
-    private animationTime = 0
     private lastTime = 0
     // Время последнего отрисованного кадра — для ограничения FPS (settings.maxFps).
     private lastFrameTime = 0
-    private lastDt = INITIAL_FRAME_DELTA_MS
+    // Время прошлого вызова rAF (любого, в т.ч. пропущенного ограничением).
+    private lastRafTime = 0
+    // Интервал от прошлого вызова rAF: по нему ограничитель видит пропущенные vsync.
+    private lastRafGap = 0
+    // Оценка частоты монитора по быстрым интервалам rAF; 0 — ещё не оценена.
+    // Нужна, чтобы цель авто-разрешения не была выше, чем монитор вообще
+    // способен показать (иначе FPS всегда «ниже цели» и разрешение скачет).
+    private refreshHz = 0
+    private readonly rafIntervals = new Float32Array(REFRESH_SAMPLES)
+    private rafIntervalCount = 0
+    private rafIntervalPos = 0
+    private refreshEstimateAt = 0
+    // Текстовый узел счётчика FPS: запись в .data — мутация characterData,
+    // а не childList, и MutationObserver плеера (main.tsx) на неё не реагирует.
+    private fpsText: Text | null = null
     private rafId = 0
     private resizeObserver: ResizeObserver | null = null
     private coverObserver: MutationObserver | null = null
@@ -163,34 +239,76 @@ export class CanvasBackground {
     private lastAppliedFilter: string | null = null
 
     private settings: AddonRuntimeSettings = { ...DEFAULT_RUNTIME_SETTINGS }
+    // Палитра после гармонизации — то, что реально рисуется.
     private basePalette: string[] = []
+    // Доли площади цветов палитры (для «Шёлка»); пусто — доли равные.
+    private paletteWeights: number[] = []
     // Топ-2 цвета обложки (по убыванию веса кластера). Нужны для mixed-режима,
     // где 4 derived-цвета HSL-блендятся с 2 топовыми цветами обложки.
     private coverTopPalette: string[] = []
     private disabled = false
-    // Живёт ли сейчас canvas/bgDiv в DOM полноэкранного плеера и крутится ли rAF-цикл.
-    // false — фон открепллён (плеер свёрнут из fullscreen), но экземпляр, WebGL-контекст,
-    // шейдеры и блобы НЕ уничтожены — см. detach()/attach().
+    // Живёт ли сейчас canvas в DOM полноэкранного плеера и крутится ли rAF-цикл.
+    // false — фон откреплён (плеер свёрнут из fullscreen), но экземпляр, WebGL-контекст,
+    // шейдер и палитра НЕ уничтожены — см. detach()/attach().
     private isAttached = false
 
     private fpsElement: HTMLDivElement | null = null
     private fpsFrames = 0
     private fpsLastSampleTime = 0
+    // Замер времени кадра на видеокарте для счётчика FPS (если драйвер даёт
+    // EXT_disjoint_timer_query_webgl2): запросы в полёте и сумма за интервал.
+    private gpuTimer: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null = null
+    private gpuQueries: { q: WebGLQuery; rec: TraceFrame | null }[] = []
+    private gpuSumMs = 0
+    private gpuCount = 0
+    // Сглаженное время кадра на видеокарте (мс), 0 — замеров ещё нет. Нужно
+    // правилу неактивного окна: половинное разрешение помогает, только если
+    // кадры режет видеокарта.
+    private gpuRecentMs = 0
+    // Диагностика для счётчика FPS: сколько раз в секунду срабатывает таймер.
+    // Если таймеры идут часто, а кадров мало — кадры ограничивает показ
+    // (браузер, драйвер), а не занятость процесса.
+    private timerTicks = 0
+    private timerRate = 0
+    private timerProbe = 0
+    private timerProbeStart = 0
+    // Окно не активно, FPS низкий, но видеокарта почти не занята — половинное
+    // разрешение не поможет (см. tickInactive).
+    private inactiveNotGpu = false
 
-    private backgroundColor: string = INITIAL_BACKGROUND_COLOR
-    private targetBackgroundColor: string = INITIAL_BACKGROUND_COLOR
-    private backgroundMix: number = 1
-    // Сдвиг фазы для фона — повторяет формулу блобов (i / count) * PALETTE_WAVE_SPREAD.
-    // Фон не имеет индекса i, поэтому берём середину волны (медиану colorOffset блобов).
-    // Благодаря этому кривая бленда фона — одна из семейства кривых блобов:
-    // общий старт (colorMix=0), общий финиш (colorMix=1), одна и та же smoothstep-форма.
-    private backgroundColorOffset: number = 0
+    // Консольная отладка (см. debug.ts): трассировка, пауза, переопределения.
+    private trace: RenderTrace | null = null
+    private traceDone: ((report: TraceReport) => void) | null = null
+    private traceRec: TraceFrame | null = null
+    private lastFieldMs = 0
+    private lastShadeMs = 0
+    private debugPaused = false
+    private debugRes: SilkResolution | null = null
+    private debugCap: number | null = null
+
+    // Режим «Авто» разрешения ткани (см. tickAutoResolution).
+    private autoHalf = false
+    private autoFrames = 0
+    private autoWindowStart = 0
+    private autoLowWindows = 0
+    private autoGoodWindows = 0
+    private autoUpWindows = AUTO_RES_UP_WINDOWS
+    private autoCooldownUntil = 0
+    // Проверка после переключения: помогло ли оно.
+    private autoProbe: { fpsBefore: number; toHalf: boolean } | null = null
+    // Неактивное окно (фокус в другом окне) с FPS ниже порога — половинное
+    // разрешение до возвращения фокуса (см. tickInactive).
+    private windowFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true
+    private inactiveHalf = false
+    private inactiveFrames = 0
+    private inactiveWindowStart = 0
 
     private coverRequestId = 0
     private lastAppliedSrc: string | null = null
     private coverDebounceTimer: number | null = null
     private pendingCoverSrc: string | null = null
-    private lastAppliedTrackId: string | null = null
+    // Палитра уже применялась: первая применяется мгновенно, следующие — с переходом.
+    private hasPalette = false
 
     // Источник палитры: 'cover' (обложка) / 'derivedColors' (акцентные цвета трека из player API).
     // Если usingJsonPalette=true — applyCover/loadCover игнорируются,
@@ -198,12 +316,11 @@ export class CanvasBackground {
     private usingJsonPalette = false
     private jsonPoller: TrackColorsWatcher | null = null
     private lastJsonTrackId: string | null = null
-    private lastPaletteUpdateTime: number = 0
 
     // Источник, для которого сейчас реально запущены поллер/observer (см.
     // applyPaletteFromSource). Нужен, чтобы отличить настоящую смену режима
     // от повторного вызова requestPaletteRefresh() без смены источника —
-    // иначе каждый такой вызов сбрасывал бы lastJsonTrackId/lastAppliedTrackId
+    // иначе каждый такой вызов сбрасывал бы lastJsonTrackId
     // и палитра переприменялась бы по несколько раз на одну смену трека.
     private activePaletteSource: string | null = null
 
@@ -215,31 +332,20 @@ export class CanvasBackground {
     constructor(container: HTMLElement, initialSettings?: Partial<AddonRuntimeSettings>) {
         this.container = container
 
-        // --- Фоновый div (должен идти первым в DOM, чтобы canvas рендерился поверх) ---
-        this.bgDiv = document.createElement('div')
-        this.bgDiv.className = 'c2a-bg-div'
-        // Инлайн-стили, чтобы div заполнял контейнер независимо от состояния styles.css.
-        Object.assign(this.bgDiv.style, {
-            position: 'absolute',
-            inset: '0',
-            pointerEvents: 'none',
-        } satisfies Partial<CSSStyleDeclaration>)
-
         // --- WebGL2 canvas ---
         this.canvas = document.createElement('canvas')
         this.canvas.className = 'c2a-canvas-bg'
-        // Инлайн-позиционирование, как у bgDiv: холст должен лежать поверх
-        // подложки, даже если CSS аддона не применился.
+        // Инлайн-позиционирование: холст заполняет контейнер, даже если CSS
+        // аддона не применился.
         Object.assign(this.canvas.style, {
             position: 'absolute',
             inset: '0',
             pointerEvents: 'none',
         } satisfies Partial<CSSStyleDeclaration>)
-        // alpha:true → прозрачный очищающий цвет, чтобы фон bgDiv просвечивал;
-        // premultipliedAlpha:false → straight alpha — проще математика смешивания.
+        // «Шёлк» непрозрачен в каждом пикселе, поэтому буфер без альфа-канала:
+        // браузеру не нужно смешивать холст со страницей под ним при композитинге.
         const gl = this.canvas.getContext('webgl2', {
-            alpha: true,
-            premultipliedAlpha: false,
+            alpha: false,
             antialias: false,
             depth: false,
             stencil: false,
@@ -254,6 +360,12 @@ export class CanvasBackground {
             )
         }
         this.gl = gl
+        try {
+            const info = gl.getExtension('WEBGL_debug_renderer_info')
+            log(`WebGL: ${info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)}`)
+        } catch {
+            // только диагностика
+        }
 
         if (initialSettings) {
             this.settings = { ...DEFAULT_RUNTIME_SETTINGS, ...initialSettings }
@@ -265,13 +377,12 @@ export class CanvasBackground {
             return
         }
 
-        // Сначала bgDiv, сразу за ним — canvas: при равных z-index холст
-        // оказывается поверх подложки даже без styles.css.
         this.insertLayers()
         this.container.classList.add('canvas-mode')
 
         this.initGL()
-        this.applyCanvasFilter(this.effectiveFilter(this.settings))
+        this.compiledFilter = compileFilter(this.settings.filter)
+        this.applyCanvasFilter(this.compiledFilter.css)
         this.createFpsElement()
         this.resize()
         this.startAnimation()
@@ -283,19 +394,20 @@ export class CanvasBackground {
             window.addEventListener('resize', this.onWindowResize)
         }
 
-        const initialDominant = dominantBgFromPalette(FALLBACK_PALETTE, this.settings.bgLightness)
-        this.applyPalette(FALLBACK_PALETTE, initialDominant)
+        this.applyPalette(FALLBACK_PALETTE)
 
         this.applyPaletteFromSource()
+        window.addEventListener('focus', this.onWindowFocus)
+        window.addEventListener('blur', this.onWindowBlur)
 
         log('background attached to', container)
-        this.currentBlobSpeed = this.settings.blobSpeed
+        this.currentSpeed = this.settings.blobSpeed
         this.subscribePlayer()
 
         this.isAttached = true
     }
 
-    // Play/pause: на паузе блобы плавно замедляются до BLOB_PAUSE_SPEED,
+    // Play/pause: на паузе ткань плавно замедляется до BLOB_PAUSE_SPEED,
     // при воспроизведении возвращаются к скорости из настроек.
     private subscribePlayer(): void {
         const onPlaying = (isPlaying: boolean): void => {
@@ -323,95 +435,32 @@ export class CanvasBackground {
 
     private initGL(): void {
         const gl = this.gl
-
-        const vert = this.compileShader(gl.VERTEX_SHADER, VERT_SRC)
-        const frag = this.compileShader(gl.FRAGMENT_SHADER, FRAG_SRC)
-
-        const program = gl.createProgram()
-        if (!program) throw new Error('gl.createProgram() returned null')
-        gl.attachShader(program, vert)
-        gl.attachShader(program, frag)
-        gl.linkProgram(program)
-
-        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-            const info = gl.getProgramInfoLog(program)
-            gl.deleteProgram(program)
-            throw new Error(`Shader link failed: ${info}`)
+        // Двухпроходный режим требует рендера во float32-текстуру и её
+        // линейной фильтрации. В 16 битах ступеньки значений полей видны в
+        // освещении складок, поэтому без float32 — однопроходный шейдер.
+        const twoPass = gl.getExtension('EXT_color_buffer_float') !== null && gl.getExtension('OES_texture_float_linear') !== null
+        if (twoPass) {
+            this.silkProgram = this.linkProgram(SILK_VERT_SRC, SILK_SHADE_FRAG_SRC)
+            this.fieldProgram = this.linkProgram(SILK_VERT_SRC, SILK_FIELD_FRAG_SRC)
+            this.fieldU = this.uniformsOf(this.fieldProgram)
+            this.fieldTexture = gl.createTexture()
+            this.fieldFramebuffer = gl.createFramebuffer()
+            gl.bindTexture(gl.TEXTURE_2D, this.fieldTexture)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+            gl.bindTexture(gl.TEXTURE_2D, null)
+            log(`initGL: двухпроходный режим (поля шума в текстуре 1/${FIELD_DOWNSCALE})`)
+        } else {
+            this.silkProgram = this.linkProgram(SILK_VERT_SRC, SILK_FRAG_SRC)
+            log('initGL: float32-текстуры недоступны — однопроходный режим')
         }
-
-        // Шейдеры уже вкомпилированы в программу; держать их отдельно не нужно.
-        gl.deleteShader(vert)
-        gl.deleteShader(frag)
-
-        this.program = program
-
-        // --- Геометрия единичного квадрата (triangle-strip quad, 4 вершины) ---
-        //   (-1,-1)  (1,-1)
-        //   (-1, 1)  (1, 1)
-        const positions = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1])
-
-        const buf = gl.createBuffer()
-        if (!buf) throw new Error('gl.createBuffer() returned null')
-        this.positionBuffer = buf
-
-        const vao = gl.createVertexArray()
-        if (!vao) throw new Error('gl.createVertexArray() returned null')
-        this.vao = vao
-
-        gl.bindVertexArray(vao)
-        gl.bindBuffer(gl.ARRAY_BUFFER, buf)
-        gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW)
-
-        const aUnitPos = gl.getAttribLocation(program, 'a_unitPos')
-        gl.enableVertexAttribArray(aUnitPos)
-        gl.vertexAttribPointer(aUnitPos, 2, gl.FLOAT, false, 0, 0)
-
-        gl.bindVertexArray(null)
-        gl.bindBuffer(gl.ARRAY_BUFFER, null)
-
-        // --- Кэшируем локации юниформов ---
-        const loc = (name: string): WebGLUniformLocation => {
-            const l = gl.getUniformLocation(program, name)
-            if (!l) log(`initGL: юниформ "${name}" не найден — возможно, шейдер его оптимизировал`)
-            return l!
-        }
-        this.uResolution = loc('u_resolution')
-        this.uRotation = loc('u_rotation')
-        this.uBlobCenter = loc('u_blobCenter')
-        this.uBlobRadius = loc('u_blobRadius')
-        this.uColor = loc('u_color')
-        this.uPrevColor = loc('u_prevColor')
-        this.uBlendT = loc('u_blendT')
-        this.uTime = loc('u_time')
-        this.uAspect = loc('u_aspect')
-        this.uWarp = loc('u_warp')
-        this.uFlow = loc('u_flow')
-        this.uSaturation = loc('u_saturation')
-        this.uHighlight = loc('u_highlight')
-
-        // Один раз задаём дефолтные значения «шейдерных» юниформов.
-        // u_time/u_aspect обновляются каждый кадр; остальные — на лету из applySettings(),
-        // но начальные значения нужны на первом кадре до applySettings().
-        gl.useProgram(program)
-        gl.uniform1f(this.uTime, 0)
-        gl.uniform1f(this.uAspect, 1)
-        gl.uniform1f(this.uWarp, BLOB_WARP_DEFAULT)
-        gl.uniform1f(this.uFlow, BLOB_FLOW_DEFAULT)
-        gl.uniform1f(this.uSaturation, BLOB_SATURATION_DEFAULT)
-        gl.uniform1f(this.uHighlight, BLOB_HIGHLIGHT_DEFAULT)
-        gl.useProgram(null)
-
-        this.initSilkGL()
-    }
-
-    // Программа режима «Шёлк». Собирается всегда, чтобы режим можно было
-    // переключать в настройках без пересоздания WebGL-контекста.
-    private initSilkGL(): void {
-        const gl = this.gl
-        const program = this.linkProgram(SILK_VERT_SRC, SILK_FRAG_SRC)
-        this.silkProgram = program
+        this.silkU = this.uniformsOf(this.silkProgram)
+        this.gpuTimer = gl.getExtension('EXT_disjoint_timer_query_webgl2') as typeof this.gpuTimer
 
         // Один треугольник, перекрывающий весь экран (дешевле двух треугольников quad'а).
+        // a_pos во всех программах привязан к локации 0 (см. linkProgram).
         const buf = gl.createBuffer()
         if (!buf) throw new Error('gl.createBuffer() returned null')
         this.silkBuffer = buf
@@ -422,28 +471,53 @@ export class CanvasBackground {
         gl.bindVertexArray(vao)
         gl.bindBuffer(gl.ARRAY_BUFFER, buf)
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW)
-        const aPos = gl.getAttribLocation(program, 'a_pos')
-        gl.enableVertexAttribArray(aPos)
-        gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
+        gl.enableVertexAttribArray(0)
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
         gl.bindVertexArray(null)
         gl.bindBuffer(gl.ARRAY_BUFFER, null)
+    }
 
-        const loc = (name: string): WebGLUniformLocation => {
-            const l = gl.getUniformLocation(program, name)
-            if (!l) log(`initSilkGL: юниформ "${name}" не найден — возможно, шейдер его оптимизировал`)
-            return l!
+    private uniformsOf(program: WebGLProgram): SilkUniforms {
+        const gl = this.gl
+        const result = {} as SilkUniforms
+        for (const key of Object.keys(SILK_UNIFORMS) as (keyof typeof SILK_UNIFORMS)[]) {
+            result[key] = gl.getUniformLocation(program, SILK_UNIFORMS[key])
         }
-        this.silkU = {
-            res: loc('u_res'),
-            time: loc('u_time'),
-            mix: loc('u_mix'),
-            flow: loc('u_flow'),
-            fold: loc('u_fold'),
-            sat: loc('u_sat'),
-            lum: loc('u_lum'),
-            pal: loc('u_pal'),
-            prev: loc('u_prev'),
-        }
+        return result
+    }
+
+    // Пересоздаёт текстуру полей под размер буфера рендера. Если видеокарта
+    // всё же не может рисовать в неё, переходит в однопроходный режим.
+    private resizeFieldTexture(physW: number, physH: number): void {
+        if (!this.fieldProgram || !this.fieldTexture || !this.fieldFramebuffer) return
+        const gl = this.gl
+        this.fieldWidth = Math.max(1, Math.ceil(physW / FIELD_DOWNSCALE))
+        this.fieldHeight = Math.max(1, Math.ceil(physH / FIELD_DOWNSCALE))
+        gl.bindTexture(gl.TEXTURE_2D, this.fieldTexture)
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, this.fieldWidth, this.fieldHeight, 0, gl.RGBA, gl.FLOAT, null)
+        gl.bindTexture(gl.TEXTURE_2D, null)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fieldFramebuffer)
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.fieldTexture, 0)
+        const complete = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+        if (complete) return
+        log('resizeFieldTexture: framebuffer полей неполный — переходим в однопроходный режим')
+        this.disposeFieldPass()
+        gl.deleteProgram(this.silkProgram)
+        this.silkProgram = this.linkProgram(SILK_VERT_SRC, SILK_FRAG_SRC)
+        this.silkU = this.uniformsOf(this.silkProgram)
+        this.paletteDirty = true
+    }
+
+    private disposeFieldPass(): void {
+        const gl = this.gl
+        if (this.fieldProgram) gl.deleteProgram(this.fieldProgram)
+        if (this.fieldTexture) gl.deleteTexture(this.fieldTexture)
+        if (this.fieldFramebuffer) gl.deleteFramebuffer(this.fieldFramebuffer)
+        this.fieldProgram = null
+        this.fieldTexture = null
+        this.fieldFramebuffer = null
+        this.fieldU = null
     }
 
     private linkProgram(vertSrc: string, fragSrc: string): WebGLProgram {
@@ -454,6 +528,8 @@ export class CanvasBackground {
         if (!program) throw new Error('gl.createProgram() returned null')
         gl.attachShader(program, vert)
         gl.attachShader(program, frag)
+        // Общий VAO для всех программ: вершины всегда в локации 0.
+        gl.bindAttribLocation(program, 0, 'a_pos')
         gl.linkProgram(program)
         gl.deleteShader(vert)
         gl.deleteShader(frag)
@@ -465,22 +541,9 @@ export class CanvasBackground {
         return program
     }
 
-    // Вставляет подложку и холст в начало контейнера в порядке bgDiv → canvas.
+    // Вставляет холст в начало контейнера, под содержимое плеера.
     private insertLayers(): void {
-        this.container.insertBefore(this.bgDiv, this.container.firstChild)
-        this.container.insertBefore(this.canvas, this.bgDiv.nextSibling)
-    }
-
-    private get isSilk(): boolean {
-        return this.settings.renderMode === RENDER_MODE_SILK
-    }
-
-    // Итоговый CSS-фильтр холста. «Кружки» размываются на blobBlur px,
-    // «Шёлк» не размывается: blur() стёр бы складки. Пользовательский фильтр
-    // (уже без blur) добавляется в обоих режимах.
-    private effectiveFilter(settings: AddonRuntimeSettings): string {
-        const blur = settings.renderMode === RENDER_MODE_SILK || settings.blobBlur <= 0 ? '' : `blur(${settings.blobBlur}px)`
-        return [blur, settings.filter].filter(Boolean).join(' ')
+        this.container.insertBefore(this.canvas, this.container.firstChild)
     }
 
     private compileShader(type: number, src: string): WebGLShader {
@@ -513,29 +576,32 @@ export class CanvasBackground {
         this.resizeObserver?.disconnect()
         this.coverObserver?.disconnect()
         window.removeEventListener('resize', this.onWindowResize)
+        window.removeEventListener('focus', this.onWindowFocus)
+        window.removeEventListener('blur', this.onWindowBlur)
         this.container.classList.remove('canvas-mode')
         this.unsubscribePlayer?.()
         this.unsubscribePlayer = null
+        this.rhythm.destroy()
 
         // Освобождаем WebGL-ресурсы (одного удаления canvas недостаточно, чтобы освободить память GPU).
         if (!this.disabled) {
             const gl = this.gl
-            gl.deleteProgram(this.program)
-            gl.deleteVertexArray(this.vao)
-            gl.deleteBuffer(this.positionBuffer)
             gl.deleteProgram(this.silkProgram)
+            this.disposeFieldPass()
+            for (const { q } of this.gpuQueries) gl.deleteQuery(q)
+            this.gpuQueries = []
             gl.deleteVertexArray(this.silkVao)
             gl.deleteBuffer(this.silkBuffer)
             // Явно теряем контекст — гарантирует очистку со стороны GPU.
             gl.getExtension('WEBGL_lose_context')?.loseContext()
         }
 
-        this.bgDiv.remove()
         this.canvas.remove()
 
         if (this.fpsElement) {
             this.fpsElement.remove()
             this.fpsElement = null
+            this.fpsText = null
             log('fps element removed')
         }
 
@@ -561,16 +627,19 @@ export class CanvasBackground {
     }
 
     // Открепляет фон от DOM полноэкранного плеера БЕЗ уничтожения WebGL-контекста,
-    // шейдеров, блобов и палитры. Останавливает rAF-цикл (главная экономия ресурсов —
-    // без него не тратится время ни на updateBlobs(), ни на draw()), останавливает
+    // шейдера и палитры. Останавливает rAF-цикл (главная экономия ресурсов —
+    // без него не тратится время ни на update(), ни на draw()), останавливает
     // JSON-поллер и cover-observer (не нужны, пока фон не виден), но оставляет
-    // canvas/bgDiv/fpsElement в памяти (просто вынутыми из DOM), чтобы attach()
+    // canvas/fpsElement в памяти (просто вынутыми из DOM), чтобы attach()
     // мог мгновенно вернуть их обратно без повторной инициализации WebGL2.
     detach(): void {
         if (this.disabled) return
         if (!this.isAttached) return
 
         this.stopAnimation()
+        // Плеер закрыт: снимаем заявку на CSS-переменные Rhythm, чтобы он не
+        // пересчитывал стили страницы впустую. Первый кадр после attach() включит её снова.
+        this.rhythm.setEnabled(false)
 
         this.jsonPoller?.stop()
         this.coverObserver?.disconnect()
@@ -586,7 +655,6 @@ export class CanvasBackground {
         window.removeEventListener('resize', this.onWindowResize)
 
         this.container.classList.remove('canvas-mode')
-        this.bgDiv.remove()
         this.canvas.remove()
         this.fpsElement?.remove()
 
@@ -600,8 +668,8 @@ export class CanvasBackground {
     }
 
     // Возвращает ранее откреплённый фон в DOM новой модалки fullscreen-плеера,
-    // переиспользуя уже созданные canvas/WebGL-контекст/шейдеры/блобы — без единого
-    // gl.createProgram()/gl.createBuffer() и без recreateBlobs(). Возобновляет rAF-цикл
+    // переиспользуя уже созданные canvas/WebGL-контекст/шейдер — без единого
+    // gl.createProgram()/gl.createBuffer(). Возобновляет rAF-цикл
     // и перепривязывает поллер/observer палитры к новому DOM (старый poster-content
     // узел уничтожен вместе со старой модалкой).
     attach(container: HTMLElement): void {
@@ -659,7 +727,7 @@ export class CanvasBackground {
         // Если источник палитры не менялся и это не принудительный пересчёт
         // (смена настройки paletteSource) — поллер и dedupe-состояние уже
         // корректны, полный сброс не нужен. Раньше он выполнялся безусловно,
-        // из-за чего lastJsonTrackId/lastAppliedTrackId сбрасывались на каждый
+        // из-за чего lastJsonTrackId сбрасывался на каждый
         // такой вызов, и один и тот же трек применялся заново несколько раз —
         // отсюда резкий «скачок» цвета вместо одного плавного перехода.
         if (!force && this.activePaletteSource === source) {
@@ -681,8 +749,6 @@ export class CanvasBackground {
         this.jsonPoller?.stop()
         this.jsonPoller = null
         this.lastJsonTrackId = null
-        this.lastAppliedTrackId = null
-        this.lastPaletteUpdateTime = 0
         // Отключаем предыдущий observer обложки (если был из другого режима) и
         // инвалидируем debounce/in-flight загрузку обложки, чтобы устаревший
         // результат не перезаписал палитру нового режима после переключения.
@@ -744,13 +810,13 @@ export class CanvasBackground {
             log(`applyTrackUpdate: track.id="${update.id}" не изменился, пропуск`)
             return
         }
+        if (this.lastJsonTrackId !== null) this.startSwirl()
         this.lastJsonTrackId = update.id
         log(`applyTrackUpdate: новый track.id="${update.id}", применяем палитру (source=${source})`)
         const palette =
             source === PALETTE_SOURCE_MIXED ? mixDerivedWithCover(update.colors, this.coverTopPalette) : expandDerivedPalette(update.colors)
-        const dominant = dominantBgFromPalette(palette, this.settings.bgLightness)
         this.basePalette = palette
-        this.applyPalette(palette, dominant, update.id)
+        this.applyPalette(palette)
     }
 
     // -------------------------------------------------------------------------
@@ -766,16 +832,13 @@ export class CanvasBackground {
         const width = this.container.clientWidth || window.innerWidth
         const height = this.container.clientHeight || window.innerHeight
 
-        // Размер буфера рендера: CSS-размер × renderScale. DPR не учитываем —
-        // картинка всё равно размыта CSS-фильтром, а браузер растягивает маленький
-        // буфер до CSS-размера с билинейной фильтрацией. Это главная экономия GPU:
-        // при renderScale=0.35 шейдер считает ~8× меньше пикселей, чем при 1,
-        // и ~30× меньше, чем при прежнем рендере в физическом разрешении на DPR 2.
-        // «Шёлк» не размывается фильтром, и дробное растяжение маленького буфера
-        // даёт на нём ступеньки. Поэтому буфер в родном разрешении экрана, а на
+        // Размер буфера рендера. Дробное растяжение маленького буфера даёт на
+        // ткани ступеньки, поэтому буфер в родном разрешении экрана, а на
         // экранах ≥1.5× — ровно вдвое меньше, чтобы растяжение было целым.
+        // Половинное разрешение делит ещё на 2 (в 4 раза меньше пикселей),
+        // четвертное — на 4; растяжение остаётся целым.
         const dpr = window.devicePixelRatio || 1
-        const scale = this.isSilk ? (dpr < 1.5 ? dpr : dpr / 2) : this.settings.renderScale
+        const scale = (dpr < 1.5 ? dpr : dpr / 2) * this.resolutionFactor
         const physW = Math.max(1, Math.round(width * scale))
         const physH = Math.max(1, Math.round(height * scale))
 
@@ -783,8 +846,6 @@ export class CanvasBackground {
         // обновляем их всегда, безусловно.
         this.canvas.style.width = width + 'px'
         this.canvas.style.height = height + 'px'
-        this.bgDiv.style.width = width + 'px'
-        this.bgDiv.style.height = height + 'px'
 
         // А вот canvas.width/height — дорогая операция: ЛЮБОЕ присвоение (даже
         // того же самого значения) немедленно очищает буфер отрисовки WebGL в
@@ -798,22 +859,23 @@ export class CanvasBackground {
             this.canvas.height = physH
             this.lastPhysWidth = physW
             this.lastPhysHeight = physH
+            this.trace?.mark(`буфер ${physW}×${physH}`)
 
-            // Viewport WebGL в физических пикселях; шейдер оперирует CSS-пикселями
-            // (u_resolution задаётся в CSS-пикселях), так что DPR прозрачен для логики блобов.
-            gl.viewport(0, 0, physW, physH)
+            this.resizeFieldTexture(physW, physH)
 
             // Сразу перерисовываем кадр синхронно, не дожидаясь следующего тика
             // requestAnimationFrame — иначе между очисткой буфера выше и следующим
             // draw() браузер может отрисовать полностью прозрачный канвас, что и
             // выглядит как мерцание при resize.
             if (!this.disabled) {
-                this.draw(this.lastTime || performance.now())
+                this.draw()
             }
         }
 
         // Обновляем CSS-фильтр только если он реально изменился (см. applyCanvasFilter).
-        this.applyCanvasFilter(this.effectiveFilter(this.settings))
+        this.applyCanvasFilter(this.compiledFilter.css)
+        // Обложка могла сместиться вместе с раскладкой — перечитаем центр.
+        this.coverRectElapsed = Infinity
     }
 
     // -------------------------------------------------------------------------
@@ -826,35 +888,96 @@ export class CanvasBackground {
         // (время, прошедшее, пока фон был откреплён/на паузе, не должно «прыгнуть» в анимацию).
         this.lastTime = 0
         this.lastFrameTime = 0
+        this.lastRafTime = 0
+        this.lastRafGap = 0
+        // Оценка частоты — заново при каждом открытии плеера (окно могли
+        // перенести на другой монитор).
+        this.refreshHz = 0
+        this.rafIntervalCount = 0
+        this.rafIntervalPos = 0
+        this.autoWindowStart = 0
+        this.inactiveWindowStart = 0
+        // Таймер диагностики: isAttached на этот момент может быть ещё false
+        // (конструктор, attach) — включаем его с первого кадра.
+        let probeChecked = false
         const loop = (time: number): void => {
+            if (!probeChecked) {
+                probeChecked = true
+                this.updateTimerProbe()
+            }
             this.rafId = requestAnimationFrame(loop)
+            const trace = this.trace
+            trace?.rafTick(time)
+            this.trackRefresh(time)
+            // Пауза из консоли (c2a.pause()); c2a.step() рисует кадры сам.
+            if (this.debugPaused) {
+                this.lastTime = 0
+                return
+            }
             // Ограничение FPS: rAF вызывается на частоте монитора, лишние тики
-            // пропускаем без рендера. Допуск 1 мс — чтобы на 60 Гц при лимите 60
-            // не терять кадры из-за дрожания таймстемпов rAF.
-            const maxFps = this.settings.maxFps
+            // пропускаем без рендера. Допуск (до 1 мс, но не больше 6% интервала) —
+            // чтобы на 60 Гц при лимите 60 не терять кадры из-за дрожания
+            // таймстемпов rAF. Целая миллисекунда при высоких лимитах пропускала
+            // бы каждый vsync: на 165 Гц при лимите 144 выходило 165 FPS.
+            const maxFps = this.effectiveCap
             if (maxFps > 0 && this.lastFrameTime !== 0) {
                 const minInterval = 1000 / maxFps
                 const elapsed = time - this.lastFrameTime
-                if (elapsed < minInterval - 1) return
-                // Привязываемся к сетке интервалов, чтобы не накапливать дрейф.
-                this.lastFrameTime = time - (elapsed % minInterval)
+                const tolerance = Math.min(1, minInterval * FRAME_TOLERANCE_SHARE)
+                if (elapsed < minInterval - tolerance) {
+                    trace?.skip()
+                    return
+                }
+                // Привязываемся к сетке интервалов, чтобы не накапливать дрейф:
+                // кадр, опоздавший из-за того, что vsync не совпал с интервалом,
+                // отдаёт опоздание следующему. Но если браузер пропустил vsync
+                // (интервал rAF больше полутора периодов монитора: неактивное
+                // окно, нагрузка), отсчёт идёт от этого кадра. Иначе ограничитель
+                // «догонял» бы сетку, и следующий кадр шёл бы через 1 vsync:
+                // вместо одной заминки — две (22 мс, затем 11; 28, затем 5,6).
+                // А если кадр прошёл только благодаря допуску (elapsed чуть
+                // меньше интервала), остаток брать нельзя: elapsed % interval =
+                // elapsed, и точка отсчёта не сдвинулась бы вовсе.
+                const vsyncDropped = this.refreshHz > 0 && this.lastRafGap > (1000 / this.refreshHz) * 1.5
+                this.lastFrameTime = elapsed >= minInterval && !vsyncDropped ? time - (elapsed % minInterval) : time
             } else {
                 this.lastFrameTime = time
             }
-            const dt = this.lastTime === 0 ? 16 : time - this.lastTime
+            // Ограничение шага: после долгой паузы rAF ткань не должна «прыгать».
+            const dt = this.lastTime === 0 ? 16 : Math.min(time - this.lastTime, MAX_FRAME_DT_MS)
             this.lastTime = time
-            this.lastDt = dt
-            this.updateBlobs(dt)
-            this.draw(time)
+            if (!trace) {
+                this.update(dt)
+                this.draw()
+            } else {
+                const t0 = performance.now()
+                this.update(dt)
+                const t1 = performance.now()
+                this.traceRec = this.traceFrame(trace, time, t1 - t0)
+                this.draw()
+                const rec = this.traceRec
+                rec.field = Math.round(this.lastFieldMs * 100) / 100
+                rec.shade = Math.round(this.lastShadeMs * 100) / 100
+                rec.cpu = Math.round((performance.now() - t0) * 100) / 100
+                this.traceRec = null
+            }
             this.tickFps(time)
+            this.tickInactive(time)
+            this.tickAutoResolution(time)
+            if (trace?.done) this.finishTrace()
         }
         this.rafId = requestAnimationFrame(loop)
     }
 
-    // Останавливает rAF-цикл, не трогая WebGL-ресурсы/блобы/палитру — используется
-    // при detach(), чтобы не тратить CPU/GPU на рендер блобов, пока полноэкранный
+    // Останавливает rAF-цикл, не трогая WebGL-ресурсы/палитру — используется
+    // при detach(), чтобы не тратить CPU/GPU на рендер, пока полноэкранный
     // плеер закрыт. startAnimation() позже продолжит с того же состояния.
     private stopAnimation(): void {
+        if (this.timerProbe !== 0) {
+            window.clearInterval(this.timerProbe)
+            this.timerProbe = 0
+            this.timerRate = 0
+        }
         if (this.rafId !== 0) {
             cancelAnimationFrame(this.rafId)
             this.rafId = 0
@@ -868,16 +991,18 @@ export class CanvasBackground {
     private createFpsElement(): void {
         const el = document.createElement('div')
         el.className = 'c2a-fps'
-        el.textContent = '— FPS'
+        const text = document.createTextNode('— FPS')
+        el.appendChild(text)
         el.style.display = this.settings.showFps ? 'block' : 'none'
         this.container.appendChild(el)
         this.fpsElement = el
+        this.fpsText = text
         this.fpsFrames = 0
         this.fpsLastSampleTime = 0
     }
 
     private tickFps(time: number): void {
-        if (!this.fpsElement) return
+        if (!this.fpsElement || !this.settings.showFps) return
         this.fpsFrames += 1
         if (this.fpsLastSampleTime === 0) {
             this.fpsLastSampleTime = time
@@ -886,79 +1011,295 @@ export class CanvasBackground {
         const elapsed = time - this.fpsLastSampleTime
         if (elapsed < FPS_UPDATE_INTERVAL_MS) return
         const fps = (this.fpsFrames * 1000) / elapsed
-        this.fpsElement.textContent = `${Math.round(fps)} FPS`
+        // Разрешение ткани и время кадра на видеокарте: по ним видно, во что
+        // упирается FPS — в видеокарту (GPU мс близко к интервалу кадра) или
+        // в то, как часто браузер вообще даёт рисовать.
+        const factor = this.resolutionFactor
+        const res = this.inactiveHalf ? '½ (окно не активно)' : factor === 1 ? '1×' : factor === 0.5 ? '½' : '¼'
+        // Время двух проходов фона на видеокарте. Композитинг окна сюда не входит.
+        const gpu = this.gpuCount > 0 ? ` · GPU фона ${(this.gpuSumMs / this.gpuCount).toFixed(1)} мс` : ''
+        // В неактивном окне — частота таймеров: по ней видно, кто режет кадры.
+        const timers = !this.windowFocused && this.timerRate > 0 ? ` · таймеры ${Math.round(this.timerRate)}/с` : ''
+        const why = !this.windowFocused && this.inactiveNotGpu ? ' · упор не в видеокарту' : ''
+        const hz = this.refreshHz > 0 ? ` · ${Math.round(this.refreshHz)} Гц` : ''
+        const line = `${Math.round(fps)} FPS${hz} · ${res}${gpu}${timers}${why}`
+        if (this.fpsText && this.fpsText.data !== line) this.fpsText.data = line
+        this.gpuSumMs = 0
+        this.gpuCount = 0
         this.fpsFrames = 0
         this.fpsLastSampleTime = time
     }
 
-    // -------------------------------------------------------------------------
-    // Управление блобами
-    // -------------------------------------------------------------------------
-
-    private createBlobs(colors: string[]): void {
-        this.blobs = []
-        const isMobile = window.innerWidth < MOBILE_BREAKPOINT_PX
-        const minCount = this.settings.blobCountMin
-        const maxCount = minCount * 2
-        const count = isMobile ? minCount : Math.max(minCount, Math.min(maxCount, Math.floor(window.innerWidth / BLOB_COUNT_DIVISOR_PX)))
-
-        const width = this.container.clientWidth || window.innerWidth
-        const height = this.container.clientHeight || window.innerHeight
-
-        const radiusRange = BLOB_RADIUS_MAX - BLOB_RADIUS_MIN
-        const orbitRange = BLOB_ORBIT_MAX - BLOB_ORBIT_MIN
-        const speedScale = this.settings.blobSpeed
-        const driftMin = BLOB_SPEED_DRIFT_MIN * speedScale
-        const driftMax = BLOB_SPEED_DRIFT_MAX * speedScale
-        const pulseMin = BLOB_SPEED_PULSE_MIN * speedScale
-        const pulseMax = BLOB_SPEED_PULSE_MAX * speedScale
-        const driftRange = driftMax - driftMin
-        const pulseRange = pulseMax - pulseMin
-
-        for (let i = 0; i < count; i++) {
-            const color = colors[i % colors.length]
-            this.blobs.push({
-                color,
-                targetColor: color,
-                baseX: Math.random() * width,
-                baseY: Math.random() * height,
-                radius: BLOB_RADIUS_MIN + Math.random() * radiusRange,
-                currentRadius: BLOB_RADIUS_INITIAL,
-                orbitX: BLOB_ORBIT_MIN + Math.random() * orbitRange,
-                orbitY: BLOB_ORBIT_MIN + Math.random() * orbitRange,
-                phaseX: Math.random() * Math.PI * 2,
-                phaseY: Math.random() * Math.PI * 2,
-                speedX: driftMin + Math.random() * driftRange,
-                speedY: driftMin + Math.random() * driftRange,
-                pulsePhase: Math.random() * Math.PI * 2,
-                pulseSpeed: pulseMin + Math.random() * pulseRange,
-                colorMix: 1,
-                colorOffset: (i / count) * PALETTE_WAVE_SPREAD,
-            })
+    // Доля разрешения ткани: по пресету или, в режиме «Авто», по FPS и фокусу окна.
+    private get resolutionFactor(): number {
+        switch (this.debugRes ?? this.settings.silkResolution) {
+            case 'quarter':
+                return 0.25
+            case 'half':
+                return 0.5
+            case 'auto':
+                return this.autoHalf || this.inactiveHalf ? 0.5 : 1
+            default:
+                return 1
         }
-        log(`created ${this.blobs.length} blobs from palette (speedScale=${speedScale})`, colors)
     }
 
-    // Публичный API (вынесен также в window.rescaleBlobSpeed(), см. main.tsx). Плавно переводит скорость дрейфа/пульсации уже существующих блобов
-    // от текущего эффективного значения к newSpeedScale за durationMs миллисекунд,
-    // БЕЗ пересоздания блобов: позиции, цвета, фазы и радиусы остаются прежними,
-    // масштабируются только speedX/speedY/pulseSpeed.
+    private onWindowFocus = (): void => {
+        this.windowFocused = true
+        this.trace?.mark('окно получило фокус')
+        this.inactiveNotGpu = false
+        this.updateTimerProbe()
+        if (!this.inactiveHalf) return
+        this.inactiveHalf = false
+        // Авто-режим начинает заново: замеры в фоне к активному окну не относятся.
+        this.autoProbe = null
+        this.autoWindowStart = 0
+        this.autoLowWindows = this.autoGoodWindows = 0
+        if (!this.disabled) this.resize()
+        log('неактивное окно: фокус вернулся — разрешение снова по режиму «Авто»')
+    }
+
+    private onWindowBlur = (): void => {
+        this.windowFocused = false
+        this.trace?.mark('окно потеряло фокус')
+        this.inactiveWindowStart = 0
+        this.inactiveNotGpu = false
+        this.updateTimerProbe()
+    }
+
+    // Счётчик таймеров для диагностики неактивного окна (только при видимом
+    // счётчике FPS и окне не в фокусе: в активном окне он не нужен, а таймер
+    // на 10 мс сам по себе будит процесс 100 раз в секунду).
+    private updateTimerProbe(): void {
+        const want = this.settings.showFps && this.isAttached && !this.windowFocused
+        if (want && this.timerProbe === 0) {
+            this.timerTicks = 0
+            this.timerProbeStart = performance.now()
+            this.timerProbe = window.setInterval(() => {
+                this.timerTicks += 1
+                const now = performance.now()
+                const elapsed = now - this.timerProbeStart
+                if (elapsed < 1000) return
+                this.timerRate = (this.timerTicks * 1000) / elapsed
+                this.timerTicks = 0
+                this.timerProbeStart = now
+            }, 10)
+        } else if (!want && this.timerProbe !== 0) {
+            window.clearInterval(this.timerProbe)
+            this.timerProbe = 0
+            this.timerRate = 0
+        }
+    }
+
+    // Окно не в фокусе и FPS за секунду ниже порога — сразу половинное
+    // разрешение, без проверки «помогло ли» (её делает обычный авто-режим).
+    // Действует в режиме «Авто» (пресет «Баланс»).
+    private tickInactive(time: number): void {
+        if (this.windowFocused || this.inactiveHalf || this.settings.silkResolution !== 'auto') return
+        if (this.inactiveWindowStart === 0) {
+            this.inactiveWindowStart = time
+            this.inactiveFrames = 0
+            return
+        }
+        this.inactiveFrames += 1
+        const elapsed = time - this.inactiveWindowStart
+        if (elapsed < INACTIVE_WINDOW_MS) return
+        const fps = (this.inactiveFrames * 1000) / elapsed
+        this.inactiveWindowStart = time
+        this.inactiveFrames = 0
+        const cap = this.effectiveCap
+        const threshold = cap > 0 && cap < 50 ? cap * AUTO_RES_DOWN_RATIO : INACTIVE_FPS_THRESHOLD
+        if (fps >= threshold) return
+        // Видеокарта занята малую долю кадра — кадры режет не она (например,
+        // ограничение FPS фоновых приложений в драйвере), и половинное
+        // разрешение ничего не даст, только сделает ткань мягче.
+        if (this.gpuRecentMs > 0 && this.gpuRecentMs < INACTIVE_GPU_BOUND_SHARE * (1000 / fps)) {
+            if (!this.inactiveNotGpu) {
+                this.inactiveNotGpu = true
+                log(
+                    `неактивное окно: FPS ${fps.toFixed(0)}, но видеокарта занята ${this.gpuRecentMs.toFixed(1)} мс из ${(1000 / fps).toFixed(0)} — разрешение не снижаем, кадры ограничивает не фон`,
+                )
+            }
+            return
+        }
+        this.inactiveNotGpu = false
+        this.inactiveHalf = true
+        this.autoProbe = null
+        this.resize()
+        log(`неактивное окно: FPS ${fps.toFixed(0)} < ${threshold.toFixed(0)} — половинное разрешение до возвращения фокуса`)
+        this.trace?.mark(`неактивное окно: ½ (FPS ${fps.toFixed(0)})`)
+    }
+
+    // Ограничение FPS с учётом переопределения из консоли (c2a.cap).
+    private get effectiveCap(): number {
+        return this.debugCap ?? this.settings.maxFps
+    }
+
+    // Цель FPS для авто-разрешения: ограничение (или AUTO_RES_UNLIMITED_TARGET
+    // без него), но не выше того, что монитор способен показать.
+    private get autoTarget(): number {
+        const cap = this.effectiveCap
+        const base = cap > 0 ? cap : AUTO_RES_UNLIMITED_TARGET
+        return this.refreshHz > 0 ? Math.min(base, this.refreshHz * REFRESH_TARGET_RATIO) : base
+    }
+
+    // Копит интервалы rAF, раз в секунду оценивает частоту монитора
+    // и замечает долгие паузы rAF (свёрнутое окно, отладчик, перегрузка):
+    // окна замеров FPS после паузы начинаются заново, иначе первый замер
+    // покажет FPS около нуля и включит ½ без причины.
+    private trackRefresh(time: number): void {
+        const prev = this.lastRafTime
+        this.lastRafTime = time
+        this.lastRafGap = prev === 0 ? 0 : time - prev
+        if (prev === 0) return
+        const gap = this.lastRafGap
+        if (gap > RAF_PAUSE_MS) {
+            this.autoWindowStart = 0
+            this.inactiveWindowStart = 0
+            this.fpsLastSampleTime = 0
+            this.autoProbe = null
+            this.lastTime = 0
+            this.lastFrameTime = 0
+            return
+        }
+        if (gap <= 0 || gap > 100) return
+        this.rafIntervals[this.rafIntervalPos] = gap
+        this.rafIntervalPos = (this.rafIntervalPos + 1) % REFRESH_SAMPLES
+        this.rafIntervalCount = Math.min(this.rafIntervalCount + 1, REFRESH_SAMPLES)
+        if (this.rafIntervalCount < REFRESH_SAMPLES || time - this.refreshEstimateAt < 1000) return
+        this.refreshEstimateAt = time
+        // Быстрые интервалы (10-й перцентиль), а не медиана, и только рост
+        // оценки: при перегруженной видеокарте rAF сам замедляется, и медиана
+        // показала бы достигнутый FPS вместо частоты монитора — тогда цель
+        // опустилась бы до него, и авто-разрешение не снижало бы качество.
+        const sorted = Array.from(this.rafIntervals).sort((a, b) => a - b)
+        const fast = sorted[Math.floor(REFRESH_SAMPLES * 0.1)]
+        if (fast > 0) this.refreshHz = Math.max(this.refreshHz, 1000 / fast)
+    }
+
+    private setAutoHalf(half: boolean, reason: string): void {
+        this.autoHalf = half
+        this.autoLowWindows = this.autoGoodWindows = 0
+        this.resize()
+        log(`авто-разрешение: ${half ? 'половинное' : 'полное'} — ${reason}`)
+        this.trace?.mark(`авто-разрешение: ${half ? '½' : '1×'} — ${reason}`)
+    }
+
+    // Режим «Авто»: раз в AUTO_RES_WINDOW_MS сравнивает FPS с целью (ограничение
+    // FPS или AUTO_RES_UNLIMITED_TARGET) и переключает разрешение с гистерезисом.
+    private tickAutoResolution(time: number): void {
+        if (this.settings.silkResolution !== 'auto' || this.inactiveHalf) return
+        if (this.autoWindowStart === 0) {
+            this.autoWindowStart = time
+            this.autoFrames = 0
+            return
+        }
+        this.autoFrames += 1
+        const elapsed = time - this.autoWindowStart
+        if (elapsed < AUTO_RES_WINDOW_MS) return
+        const fps = (this.autoFrames * 1000) / elapsed
+        this.autoWindowStart = time
+        this.autoFrames = 0
+        const target = this.autoTarget
+
+        const probe = this.autoProbe
+        if (probe) {
+            this.autoProbe = null
+            if (probe.toHalf && fps < probe.fpsBefore * AUTO_RES_MIN_GAIN) {
+                // Половинное не помогло: кадры режет не видеокарта.
+                this.autoCooldownUntil = time + AUTO_RES_COOLDOWN_MS
+                this.setAutoHalf(false, `половинное не подняло FPS (${probe.fpsBefore.toFixed(0)} → ${fps.toFixed(0)}), дело не в видеокарте`)
+            } else if (!probe.toHalf && fps < target * AUTO_RES_DOWN_RATIO) {
+                // В полном снова не хватает — назад, следующую попытку отложим.
+                this.autoUpWindows = Math.min(this.autoUpWindows * 2, 64)
+                this.setAutoHalf(true, `в полном FPS снова ${fps.toFixed(0)} из ${target.toFixed(0)}`)
+            } else if (!probe.toHalf) {
+                this.autoUpWindows = AUTO_RES_UP_WINDOWS
+            }
+            return
+        }
+
+        if (!this.autoHalf) {
+            if (fps < target * AUTO_RES_DOWN_RATIO) {
+                this.autoLowWindows += 1
+                // Во время паузы после неудачной попытки низкие окна не копим:
+                // иначе по её окончании ½ включилась бы по старым замерам.
+                if (time < this.autoCooldownUntil) this.autoLowWindows = 0
+                else if (this.autoLowWindows >= 2) {
+                    this.autoProbe = { fpsBefore: fps, toHalf: true }
+                    this.setAutoHalf(true, `FPS ${fps.toFixed(0)} из ${target.toFixed(0)}`)
+                }
+            } else {
+                this.autoLowWindows = 0
+            }
+        } else if (fps >= target * AUTO_RES_UP_RATIO) {
+            this.autoGoodWindows += 1
+            if (this.autoGoodWindows >= this.autoUpWindows) {
+                this.autoProbe = { fpsBefore: fps, toHalf: false }
+                this.setAutoHalf(false, `запас есть (FPS ${fps.toFixed(0)}), пробуем полное`)
+            }
+        } else {
+            this.autoGoodWindows = 0
+        }
+    }
+
+    // Начинает замер времени кадра на видеокарте (только при включённом счётчике FPS).
+    private beginGpuTimer(): WebGLQuery | null {
+        const timer = this.gpuTimer
+        // Замер идёт при видимом счётчике FPS, в неактивном окне (для tickInactive)
+        // и во время трассировки — тогда на каждый кадр.
+        const tracing = this.trace !== null
+        if (!timer || (!this.settings.showFps && this.windowFocused && !tracing) || this.gpuQueries.length >= (tracing ? 8 : 3)) return null
+        const query = this.gl.createQuery()
+        if (!query) return null
+        this.gl.beginQuery(timer.TIME_ELAPSED_EXT, query)
+        return query
+    }
+
+    private endGpuTimer(query: WebGLQuery | null): void {
+        const gl = this.gl
+        const timer = this.gpuTimer
+        if (!timer) return
+        if (query) {
+            gl.endQuery(timer.TIME_ELAPSED_EXT)
+            this.gpuQueries.push({ q: query, rec: this.traceRec })
+        }
+        // Результаты приходят с задержкой в кадр-два — забираем готовые.
+        const disjoint = gl.getParameter(timer.GPU_DISJOINT_EXT) as boolean
+        while (this.gpuQueries.length > 0) {
+            const { q, rec } = this.gpuQueries[0]
+            if (!disjoint && !(gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE) as boolean)) break
+            if (!disjoint) {
+                const ms = (gl.getQueryParameter(q, gl.QUERY_RESULT) as number) / 1e6
+                if (rec) rec.gpu = Math.round(ms * 100) / 100
+                this.gpuSumMs += ms
+                this.gpuCount += 1
+                this.gpuRecentMs = this.gpuRecentMs === 0 ? ms : this.gpuRecentMs + (ms - this.gpuRecentMs) * 0.1
+            }
+            gl.deleteQuery(q)
+            this.gpuQueries.shift()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Скорость анимации
+    // -------------------------------------------------------------------------
+
+    // Публичный API (вынесен также в window.rescaleBlobSpeed(), см. main.tsx; имя
+    // сохранено ради совместимости). Плавно переводит скорость анимации ткани
+    // от текущего значения к newSpeedScale за durationMs миллисекунд. Время
+    // ткани копится с учётом скорости, поэтому рисунок не прыгает.
     //
-    // durationMs необязателен — по умолчанию DEFAULT_BLOB_SPEED_TRANSITION_MS.
+    // durationMs необязателен — по умолчанию DEFAULT_SPEED_TRANSITION_MS.
     // durationMs=0 (или отрицательное) применяет новую скорость мгновенно, как
     // раньше делала эта функция.
-    public rescaleBlobSpeed(newSpeedScale: number, durationMs: number = DEFAULT_BLOB_SPEED_TRANSITION_MS): void {
+    public rescaleBlobSpeed(newSpeedScale: number, durationMs: number = DEFAULT_SPEED_TRANSITION_MS): void {
         if (!Number.isFinite(newSpeedScale) || newSpeedScale <= 0) {
             log(`rescaleBlobSpeed: некорректное значение newSpeedScale=${newSpeedScale}, отмена`)
             return
         }
-        if (this.blobs.length === 0) {
-            log('rescaleBlobSpeed: блобов ещё нет, менять нечего')
-            return
-        }
-
-        const safeDuration = Number.isFinite(durationMs) ? Math.max(0, durationMs) : DEFAULT_BLOB_SPEED_TRANSITION_MS
-        const fromSpeed = this.currentBlobSpeed > 0 ? this.currentBlobSpeed : newSpeedScale
+        const safeDuration = Number.isFinite(durationMs) ? Math.max(0, durationMs) : DEFAULT_SPEED_TRANSITION_MS
+        const fromSpeed = this.currentSpeed > 0 ? this.currentSpeed : newSpeedScale
 
         if (fromSpeed === newSpeedScale) {
             this.speedTransitionActive = false
@@ -966,7 +1307,7 @@ export class CanvasBackground {
         }
 
         if (safeDuration === 0) {
-            this.applyBlobSpeedScale(fromSpeed, newSpeedScale)
+            this.currentSpeed = newSpeedScale
             this.speedTransitionActive = false
             log(`rescaleBlobSpeed: мгновенно (${fromSpeed} → ${newSpeedScale})`)
             return
@@ -983,110 +1324,19 @@ export class CanvasBackground {
     }
 
     // Прогрессирует активный плавный переход скорости на dt миллисекунд. Вызывается
-    // из updateBlobs() каждый кадр. На каждом шаге вычисляет промежуточную целевую
-    // скорость по smoothstep-кривой и применяет её через applyBlobSpeedScale() —
-    // это даёт плавное ускорение/замедление без скачков между кадрами.
+    // из update() каждый кадр. На каждом шаге вычисляет промежуточную скорость
+    // по smoothstep-кривой — плавное ускорение/замедление без скачков между кадрами.
     private advanceSpeedTransition(dt: number): void {
         if (!this.speedTransitionActive) return
 
         this.speedTransitionElapsedMs += dt
         const t = clampNumber(this.speedTransitionElapsedMs / this.speedTransitionDurationMs, 0, 1)
         const eased = t * t * (3 - 2 * t) // smoothstep
-        const frameTargetSpeed = lerp(this.speedTransitionFrom, this.speedTransitionTo, eased)
-
-        this.applyBlobSpeedScale(this.currentBlobSpeed, frameTargetSpeed)
+        this.currentSpeed = lerp(this.speedTransitionFrom, this.speedTransitionTo, eased)
 
         if (t >= 1) {
             this.speedTransitionActive = false
         }
-    }
-
-    // Собственно масштабирование speedX/speedY/pulseSpeed существующих блобов —
-    // пропорционально отношению нового и старого значения speedScale. Не трогает
-    // накопленные фазы, позиции, цвета и радиусы блобов.
-    private applyBlobSpeedScale(oldSpeedScale: number, newSpeedScale: number): void {
-        if (!Number.isFinite(newSpeedScale) || newSpeedScale <= 0) return
-        if (!Number.isFinite(oldSpeedScale) || oldSpeedScale <= 0) return
-        if (oldSpeedScale === newSpeedScale) return
-
-        const ratio = newSpeedScale / oldSpeedScale
-        for (const blob of this.blobs) {
-            blob.speedX *= ratio
-            blob.speedY *= ratio
-            blob.pulseSpeed *= ratio
-        }
-        this.currentBlobSpeed = newSpeedScale
-    }
-
-    private updatePalette(colors: string[], trackId?: string | null): void {
-        if (trackId && trackId === this.lastAppliedTrackId) {
-            log(`updatePalette: пропуск повторного вызова для trackId="${trackId}" (палитра уже применена)`)
-            return
-        }
-        const now = Date.now()
-        if (now - this.lastPaletteUpdateTime < 100) {
-            log(`updatePalette: пропуск обновления (прошло ${now - this.lastPaletteUpdateTime}мс < 1000мс)`)
-            return
-        }
-        if (this.blobs.length === 0 || colors.length === 0) return
-        // Подбираем для каждого блоба ближайший новый цвет по евклидову расстоянию в RGB
-        // (тот же алгоритм, что в исходной 2D-версии).
-        const initialTargets = this.blobs.map((_, i) => colors[i % colors.length])
-        const initialRgb = initialTargets.map(hex => hexToRgb(hex))
-        const newRgb = colors.map(hex => hexToRgb(hex))
-        const used = new Array<boolean>(newRgb.length).fill(false)
-
-        this.blobs.forEach((blob, i) => {
-            let bestIdx = -1
-            let bestDist = Number.POSITIVE_INFINITY
-
-            for (let j = 0; j < newRgb.length; j++) {
-                if (used[j]) continue
-                const dr = newRgb[j].r - initialRgb[i].r
-                const dg = newRgb[j].g - initialRgb[i].g
-                const db = newRgb[j].b - initialRgb[i].b
-                const dist = dr * dr + dg * dg + db * db
-                if (dist < bestDist) {
-                    bestDist = dist
-                    bestIdx = j
-                }
-            }
-
-            if (bestIdx === -1) {
-                bestIdx = i % newRgb.length
-            }
-            used[bestIdx] = true
-
-            const newTargetColor = colors[bestIdx]
-
-            // Если переход уже шёл — фиксируем его перед запуском нового,
-            // чтобы не хранить «предыдущий предыдущего» цвет.
-            if (blob.colorMix < 1) {
-                blob.color = blob.targetColor
-                blob.colorMix = 1
-                if (newTargetColor === blob.color) {
-                    blob.targetColor = newTargetColor
-                    return
-                }
-            } else if (newTargetColor === blob.targetColor) {
-                return // уже целимся в нужный цвет, делать нечего
-            }
-
-            if (newTargetColor === blob.color) {
-                blob.targetColor = newTargetColor
-                return // цвет уже совпадает, переход не нужен
-            }
-
-            // Запускаем новый переход: blob.color — «от», newTargetColor — «к».
-            // Объекты текстур не нужны — фрагментный шейдер lerp'ит между двумя цветами.
-            blob.targetColor = newTargetColor
-            blob.colorMix = 0
-        })
-        if (trackId) {
-            this.lastAppliedTrackId = trackId
-        }
-        this.lastPaletteUpdateTime = Date.now()
-        log('palette updated', colors)
     }
 
     // -------------------------------------------------------------------------
@@ -1094,151 +1344,71 @@ export class CanvasBackground {
     // -------------------------------------------------------------------------
 
     private get effectiveFadeMs(): number {
+        if (this.fadeOverrideMs !== null) return this.fadeOverrideMs
         const fade = this.settings.paletteFadeMs
         if (fade <= 0) return 0.001
         return fade / Math.max(0.01, this.settings.paletteBlendSpeed)
     }
 
-    private shuffle<T>(arr: T[]): void {
-        for (let i = arr.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1))
-            const tmp = arr[i]
-            arr[i] = arr[j]
-            arr[j] = tmp
-        }
-    }
-
     // -------------------------------------------------------------------------
-    // Извлечение цветов (без изменений — всё ещё использует 2D-canvas для чтения пикселей)
+    // Извлечение цветов (2D-canvas для чтения пикселей, алгоритм — в palette.ts)
     // -------------------------------------------------------------------------
 
-    private extractColors(img: HTMLImageElement): string[] {
-        const c = document.createElement('canvas')
-        const x = c.getContext('2d')
-        if (!x) {
-            log('extractColors: 2d context unavailable, using fallback palette')
-            return FALLBACK_PALETTE
-        }
-        try {
-            const W = img.naturalWidth || COVER_DEFAULT_SIZE_PX
-            const H = img.naturalHeight || COVER_DEFAULT_SIZE_PX
-            c.width = W
-            c.height = H
-            x.drawImage(img, 0, 0, W, H)
-            const data = x.getImageData(0, 0, W, H).data
-            const totalPixels = W * H
-            const step = Math.max(1, Math.floor(Math.sqrt(totalPixels / COVER_SAMPLE_TARGET_COUNT)))
-
-            const cells: { r: number; g: number; b: number; weight: number }[] = []
-            for (let py = 0; py < H; py += step) {
-                for (let px = 0; px < W; px += step) {
-                    const idx = (py * W + px) * 4
-                    cells.push({ r: data[idx], g: data[idx + 1], b: data[idx + 2], weight: step * step })
-                }
-            }
-
-            if (cells.length === 0) return FALLBACK_PALETTE
-
-            this.shuffle(cells)
-
-            const MERGE_DIST_SQ = CLUSTER_MERGE_RGB_DIST * CLUSTER_MERGE_RGB_DIST
-            type Cluster = { r: number; g: number; b: number; weight: number }
-            const clusters: Cluster[] = []
-
-            for (const cell of cells) {
-                let bestIdx = -1
-                let bestDist = Number.POSITIVE_INFINITY
-                for (let i = 0; i < clusters.length; i++) {
-                    const dr = clusters[i].r - cell.r
-                    const dg = clusters[i].g - cell.g
-                    const db = clusters[i].b - cell.b
-                    const dist = dr * dr + dg * dg + db * db
-                    if (dist < MERGE_DIST_SQ && dist < bestDist) {
-                        bestDist = dist
-                        bestIdx = i
-                    }
-                }
-                if (bestIdx === -1) {
-                    clusters.push({ r: cell.r, g: cell.g, b: cell.b, weight: cell.weight })
-                } else {
-                    const cl = clusters[bestIdx]
-                    const total = cl.weight + cell.weight
-                    cl.r = (cl.r * cl.weight + cell.r * cell.weight) / total
-                    cl.g = (cl.g * cl.weight + cell.g * cell.weight) / total
-                    cl.b = (cl.b * cl.weight + cell.b * cell.weight) / total
-                    cl.weight = total
-                }
-            }
-
-            clusters.sort((a, b) => b.weight - a.weight)
-
-            const colors = clusters.slice(0, EXTRACTED_PALETTE_SIZE).map(cl => rgbToHex(Math.round(cl.r), Math.round(cl.g), Math.round(cl.b)))
-            log('extracted colors from cover', colors)
-            return colors
-        } catch (err) {
-            log('extractColors: failed to read pixels (likely cross-origin), using fallback palette', err)
-            return FALLBACK_PALETTE
-        }
+    // Два главных цвета обложки (алгоритм — в palette.ts).
+    private extractColors(source: HTMLImageElement | ImageBitmap): CoverPalette {
+        return extractAccentPalette(source)
     }
 
     // -------------------------------------------------------------------------
     // Применение палитры
     // -------------------------------------------------------------------------
 
-    private applyPalette(colors: string[], dominant?: string, trackId?: string | null): void {
-        const wasEmpty = this.blobs.length === 0
-        this.setSilkPalette(colors, wasEmpty)
-        if (wasEmpty) {
-            this.createBlobs(colors)
-            if (trackId) this.lastAppliedTrackId = trackId
-        } else {
-            this.updatePalette(colors, trackId)
+    private applyPalette(rawColors: string[], weights: number[] = []): void {
+        this.paletteWeights = weights
+        const colors = rawColors
+        this.basePalette = colors
+        // Водоворот ещё закручивается в цветах прежнего трека — новая палитра
+        // подождёт пика (см. advanceSwirl).
+        if (this.hasPalette && this.swirlT < 1 && !this.swirlPeakDone) {
+            this.swirlPending = { colors, weights }
+            log('palette ждёт пика водоворота', colors)
+            return
         }
-
-        if (dominant) {
-            if (wasEmpty) {
-                this.backgroundColor = dominant
-                this.targetBackgroundColor = dominant
-                this.backgroundMix = 1
-                this.backgroundColorOffset = 0
-            } else if (dominant !== this.targetBackgroundColor) {
-                this.backgroundColor = this.targetBackgroundColor
-                this.targetBackgroundColor = dominant
-                this.backgroundMix = 0
-                // Синхронизируем кривую фона с волной блобов: фон стартует
-                // и финиширует одновременно с ними, по той же smoothstep-форме.
-                this.backgroundColorOffset = computeBgColorOffset(colors.length)
-            }
-        }
+        // Первая палитра применяется мгновенно, следующие — плавным переходом.
+        this.setSilkPalette(colors, weights, !this.hasPalette)
+        this.hasPalette = true
+        this.trace?.mark(`палитра: ${colors.join(' ')}`)
+        log('palette updated', colors)
     }
 
-    // Готовит палитру для «Шёлка»: 6 цветов, отсортированных от тёмного к светлому
-    // (шейдер проходит их как градиент). Текущий видимый цвет становится
-    // «предыдущей» палитрой, и переход идёт от него — без скачка, даже если
-    // прошлый переход ещё не закончился.
-    private setSilkPalette(colors: string[], instant: boolean): void {
+    // Готовит палитру для «Шёлка» (порядок цветов и их доли — в silkPalette.ts).
+    // Текущий видимый цвет становится «предыдущей» палитрой, и переход идёт
+    // от него — без скачка, даже если прошлый переход ещё не закончился.
+    private setSilkPalette(colors: string[], weights: readonly number[], instant: boolean): void {
         if (colors.length === 0) return
-        const rgb: [number, number, number][] = []
-        const lifted = liftSilkPalette(colors, SILK_MIN_LIGHTNESS)
-        for (let i = 0; i < SILK_PALETTE_SIZE; i++) rgb.push(hexToRgbFloat(lifted[i % lifted.length]))
-        const luma = (c: [number, number, number]): number => c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722
-        rgb.sort((a, b) => luma(a) - luma(b))
-        const next = new Float32Array(rgb.flat())
+        const { lab: next, stops } = prepareSilkPalette(colors, weights, {
+            areaMix: this.settings.silkDominance,
+            minLightness: this.settings.silkShadowLift,
+        })
 
         if (instant) {
             this.silkPal.set(next)
             this.silkPrev.set(next)
+            this.silkStops.set(stops)
+            this.silkPrevStops.set(stops)
             this.silkMix = 1
+            this.paletteDirty = true
             return
         }
-        if (next.every((v, i) => v === this.silkPal[i])) return
+        if (next.every((v, i) => v === this.silkPal[i]) && stops.every((v, i) => v === this.silkStops[i])) return
 
         const m = this.silkMix * this.silkMix * (3 - 2 * this.silkMix)
-        for (let i = 0; i < this.silkPrev.length; i++) {
-            this.silkPrev[i] = lerp(this.silkPrev[i], this.silkPal[i], m)
-        }
+        for (let i = 0; i < this.silkPrev.length; i++) this.silkPrev[i] = lerp(this.silkPrev[i], this.silkPal[i], m)
+        for (let i = 0; i < this.silkPrevStops.length; i++) this.silkPrevStops[i] = lerp(this.silkPrevStops[i], this.silkStops[i], m)
         this.silkPal.set(next)
+        this.silkStops.set(stops)
         this.silkMix = 0
+        this.paletteDirty = true
     }
 
     // -------------------------------------------------------------------------
@@ -1291,12 +1461,38 @@ export class CanvasBackground {
                 return
             }
             log(`loadCover.onload: изображение загружено успешно, извлекаем палитру (src=${src})`)
-            const base = this.extractColors(corsImage)
-            this.basePalette = base
-            this.coverTopPalette = base.slice(0, 2)
-            const dominant = dominantBgFromPalette(base, this.settings.bgLightness)
-            this.applyPalette(base, dominant)
-            this.lastAppliedSrc = src
+            // Декодирование и уменьшение большой обложки — вне главного потока
+            // (createImageBitmap): синхронный drawImage полноразмерного JPEG
+            // занимал до сотен миллисекунд и давал рывок фона при смене трека.
+            const apply = (source: HTMLImageElement | ImageBitmap): void => {
+                if (requestId !== this.coverRequestId) return
+                const { colors: base, weights } = this.extractColors(source)
+                this.basePalette = base
+                this.coverTopPalette = base.slice(0, 2)
+                if (this.lastAppliedSrc !== null && this.lastAppliedSrc !== src) this.startSwirl()
+                this.applyPalette(base, weights)
+                this.lastAppliedSrc = src
+            }
+            const w = corsImage.naturalWidth
+            const h = corsImage.naturalHeight
+            if (typeof createImageBitmap !== 'function' || w === 0 || h === 0) {
+                apply(corsImage)
+                return
+            }
+            const scale = Math.min(1, COVER_SAMPLE_SIDE / Math.max(w, h))
+            createImageBitmap(corsImage, {
+                resizeWidth: Math.max(1, Math.round(w * scale)),
+                resizeHeight: Math.max(1, Math.round(h * scale)),
+                resizeQuality: 'high',
+            })
+                .then(bitmap => {
+                    apply(bitmap)
+                    bitmap.close()
+                })
+                .catch(err => {
+                    log('loadCover: createImageBitmap не сработал, читаем обложку напрямую', err)
+                    apply(corsImage)
+                })
         }
         corsImage.onerror = () => {
             if (requestId !== this.coverRequestId) {
@@ -1306,8 +1502,7 @@ export class CanvasBackground {
             log(`applyCover: CORS load failed for ${src}, using fallback palette`)
             this.basePalette = [...FALLBACK_PALETTE]
             this.coverTopPalette = FALLBACK_PALETTE.slice(0, 2)
-            const dominant = dominantBgFromPalette(FALLBACK_PALETTE, this.settings.bgLightness)
-            this.applyPalette(FALLBACK_PALETTE, dominant)
+            this.applyPalette(FALLBACK_PALETTE)
             this.lastAppliedSrc = src
         }
         corsImage.src = src
@@ -1388,12 +1583,17 @@ export class CanvasBackground {
 
         if (this.fpsElement && next.showFps !== prev.showFps) {
             this.fpsElement.style.display = next.showFps ? 'block' : 'none'
+            this.fpsFrames = 0
+            this.fpsLastSampleTime = 0
+            this.settings = { ...this.settings, showFps: next.showFps }
+            this.updateTimerProbe()
             log(`applySettings: fps counter ${next.showFps ? 'shown' : 'hidden'}`)
         }
 
-        if (this.effectiveFilter(next) !== this.effectiveFilter(prev)) {
-            this.applyCanvasFilter(this.effectiveFilter(next))
-            log(`applySettings: filter changed → ${this.effectiveFilter(next) || '(нет)'}`)
+        if (next.filter !== prev.filter) {
+            this.compiledFilter = compileFilter(next.filter)
+            this.applyCanvasFilter(this.compiledFilter.css)
+            log(`applySettings: filter changed → ${next.filter || '(нет)'} (в CSS: ${this.compiledFilter.css || 'ничего'})`)
         }
 
         if (this.disabled && next.enabled) {
@@ -1407,68 +1607,28 @@ export class CanvasBackground {
             return
         }
 
-        const bgChanged = next.bgLightness !== prev.bgLightness
-        if (bgChanged && this.basePalette.length > 0) {
-            // Пересчитываем доминирующий цвет от той же палитры — пользователь меняет
-            // только интенсивность приглушения, оттенок должен сохраниться.
-            const currentHex = this.targetBackgroundColor
-            const currentPalette = this.basePalette
-            const recomputed = dominantBgFromPalette(currentPalette, next.bgLightness)
-            this.backgroundColor = currentHex
-            this.targetBackgroundColor = recomputed
-            this.backgroundMix = 0
-            // Та же синхронизация с волной блобов, что и в applyPalette.
-            this.backgroundColorOffset = computeBgColorOffset(currentPalette.length)
-            log(`applySettings: bgLightness changed → ${next.bgLightness} (new bg=${recomputed})`)
-        }
-
-        const blobCountChanged = next.blobCountMin !== prev.blobCountMin
         const blobSpeedChanged = next.blobSpeed !== prev.blobSpeed
         const paletteSourceChanged = next.paletteSource !== prev.paletteSource
-
-        // Шейдерные эффекты (warp/flow/saturation/highlight) обновляются «на лету»
-        // через uniform1f — никакой recompile шейдера и recreateBlobs() не нужен.
-        if (this.program && !this.disabled) {
-            const gl = this.gl
-            gl.useProgram(this.program)
-            if (next.warp !== prev.warp) {
-                gl.uniform1f(this.uWarp, next.warp)
-                log(`applySettings: warp → ${next.warp}`)
-            }
-            if (next.flow !== prev.flow) {
-                gl.uniform1f(this.uFlow, next.flow)
-                log(`applySettings: flow → ${next.flow}`)
-            }
-            if (next.saturation !== prev.saturation) {
-                gl.uniform1f(this.uSaturation, next.saturation)
-                log(`applySettings: saturation → ${next.saturation}`)
-            }
-            if (next.highlight !== prev.highlight) {
-                gl.uniform1f(this.uHighlight, next.highlight)
-                log(`applySettings: highlight → ${next.highlight}`)
-            }
-            gl.useProgram(null)
-        }
+        const silkPaletteChanged = next.silkDominance !== prev.silkDominance || next.silkShadowLift !== prev.silkShadowLift
 
         // blobSpeed меняем «на лету» через rescaleBlobSpeed — ДО перезаписи
         // this.settings, т.к. методу нужны и старое, и новое значение.
 
-        if (blobSpeedChanged && !blobCountChanged && this.blobs.length > 0 && this.isPlayerPlaying()) {
+        if (blobSpeedChanged && this.isPlayerPlaying()) {
             this.rescaleBlobSpeed(next.blobSpeed)
         }
 
         this.settings = next
 
-        if ((next.renderScale !== prev.renderScale || next.renderMode !== prev.renderMode) && !this.disabled) {
-            // resize() читает this.settings.renderScale, поэтому вызывается после
-            // сохранения next. Буфер пересоздаётся только при смене физического размера.
+        if (next.silkResolution !== prev.silkResolution && !this.disabled) {
+            this.autoHalf = false
+            this.inactiveHalf = false
+            this.autoProbe = null
+            this.autoLowWindows = this.autoGoodWindows = 0
+            this.autoWindowStart = 0
+            // resize() читает this.settings, поэтому вызывается после сохранения next.
             this.resize()
-            log(`applySettings: renderMode=${next.renderMode}, renderScale → ${next.renderScale} (буфер ${this.lastPhysWidth}x${this.lastPhysHeight})`)
-        }
-
-        if (blobCountChanged && this.blobs.length > 0) {
-            this.recreateBlobs()
-            log(`applySettings: blobs recreated (countMin=${next.blobCountMin}, speed=${next.blobSpeed})`)
+            log(`applySettings: пресет ${next.perfPreset} — разрешение ${next.silkResolution} (буфер ${this.lastPhysWidth}x${this.lastPhysHeight})`)
         }
 
         // Смена источника палитры — переключаем режим: останавливаем поллер/observer
@@ -1477,16 +1637,15 @@ export class CanvasBackground {
         if (paletteSourceChanged && !this.disabled) {
             log(`applySettings: paletteSource changed: "${prev.paletteSource}" → "${next.paletteSource}", переключаем режим`)
             this.applyPaletteFromSource(true)
+        } else if (silkPaletteChanged && this.basePalette.length > 0 && !this.disabled) {
+            // Доли цветов и подъём тёмных влияют только на палитру «Шёлка»: плавно переходим к новой.
+            log(`applySettings: silkDominance → ${next.silkDominance}, silkShadowLift → ${next.silkShadowLift}, пересчитываем палитру «Шёлка»`)
+            this.setSilkPalette(this.basePalette, this.paletteWeights, false)
         }
     }
 
-    // Объединяет внутренний blur для смягчения блобов и опциональный CSS-фильтр,
-    // заданный пользователем, в одно значение `filter` на элементе canvas.
-    //
-    // Заменяет исходный подход с ctx.filter:
-    //   - Канвас имеет ПРОЗРАЧНЫЙ фон (WebGL очищается в α=0).
-    //   - Цвет фона хранится в bgDiv позади canvas и не подвержен blur'у.
-    //   - CSS-blur на canvas визуально смягчает только пиксели блобов.
+    // Остаток пользовательского фильтра, который нельзя посчитать в шейдере
+    // (см. compileFilter). Обычно пусто — тогда у холста нет CSS-фильтра вовсе.
     private applyCanvasFilter(userFilter: string): void {
         const userPart = userFilter && userFilter !== 'none' ? ` ${userFilter}` : ''
         if (this.lastAppliedFilter === userPart) {
@@ -1498,174 +1657,518 @@ export class CanvasBackground {
         log(`applyCanvasFilter: итоговый CSS-фильтр канваса = "${this.canvas.style.filter || '(пусто)'}"`)
     }
 
-    // Пересоздаёт блобы с новыми настройками числа/скорости, сохраняя текущую палитру.
-    private recreateBlobs(): void {
-        const palette = this.basePalette.length > 0 ? this.basePalette : FALLBACK_PALETTE
-        log(`recreateBlobs: пересоздаём блобы, используем ${this.basePalette.length > 0 ? 'сохранённую basePalette' : 'FALLBACK_PALETTE'}`)
-        this.createBlobs(palette)
-        // Все блобы стартуют в стабильном состоянии (без незавершённых переходов).
-        for (const blob of this.blobs) {
-            blob.colorMix = 1
-            blob.color = blob.targetColor
-        }
-    }
-
     // -------------------------------------------------------------------------
     // Обновление состояния за кадр
     // -------------------------------------------------------------------------
-    private updateBlobs(dt: number): void {
-        this.animationTime += dt
-        this.advanceSpeedTransition(dt)
-        this.silkTime += (dt / 1000) * this.currentBlobSpeed * SILK_TIME_SCALE
-        if (this.silkMix < 1) this.silkMix = Math.min(1, this.silkMix + dt / this.effectiveFadeMs)
-        const width = this.container.clientWidth || window.innerWidth
-        const height = this.container.clientHeight || window.innerHeight
-        const fadeMs = this.effectiveFadeMs
+    // Данные Rhythm для этого кадра. Связь включена, только если хоть один
+    // источник что-то делает; иначе Rhythm не пишет переменные зря.
+    private musicDrive(dt: number): MusicDrive {
+        const fx = this.settings.fx
+        const wanted = this.settings.rhythmEnabled && FX_SOURCES.some(src => fx[src].amount > 0)
+        this.rhythm.setEnabled(wanted)
+        const drive = this.rhythm.advance(dt)
+        return wanted ? drive : this.silentDrive
+    }
 
-        for (const blob of this.blobs) {
-            blob.baseX = Math.min(Math.max(blob.baseX, 0), width)
-            blob.baseY = Math.min(Math.max(blob.baseY, 0), height)
+    // Смена трека: запускает водоворот. Если он ещё закручивается — просто
+    // продолжается (новая палитра заменит отложенную); если уже раскручивается
+    // — начинается заново от текущих цветов.
+    private startSwirl(): void {
+        if (!this.settings.swirlEnabled || !this.hasPalette) return
+        if (this.swirlT < 1 && !this.swirlPeakDone) return
+        this.swirlT = 0
+        this.swirlPeakDone = false
+        this.trace?.mark('водоворот: старт')
+    }
 
-            // Фазы дрейфа/пульсации — накопительные (растут на dt*speed каждый кадр),
-            // а НЕ пересчитываются от абсолютного this.animationTime. Это критично
-            // для rescaleBlobSpeed(): при изменении speedX/speedY/pulseSpeed «на лету»
-            // накопленное значение фазы не трогается — меняется только скорость её
-            // дальнейшего роста, поэтому блоб плавно ускоряется/замедляется, а не
-            // «телепортируется» в другую точку орбиты.
-            blob.phaseX += dt * blob.speedX
-            blob.phaseY += dt * blob.speedY
-            blob.pulsePhase += dt * blob.pulseSpeed
+    // Огибающая водоворота 0..1..0: плавный старт, пик в середине, плавная остановка.
+    private get swirlEnvelope(): number {
+        return this.swirlT >= 1 ? 0 : 0.5 - 0.5 * Math.cos(2 * Math.PI * this.swirlT)
+    }
 
-            blob.currentRadius = blob.radius + Math.sin(blob.pulsePhase) * BLOB_PULSE_AMPLITUDE
+    // Угол закрутки в центре: до settings.swirlTurns оборотов на пике.
+    private get swirlAngle(): number {
+        return this.swirlTurns * 2 * Math.PI * this.swirlEnvelope
+    }
 
-            if (blob.color !== blob.targetColor) {
-                blob.colorMix = Math.min(1, blob.colorMix + dt / fadeMs)
-                if (blob.colorMix >= 1) {
-                    debug(`updateBlobs: переход цвета блоба завершён (${blob.color} → ${blob.targetColor})`)
-                    blob.color = blob.targetColor
-                }
+    private get swirlTurns(): number {
+        return this.settings.swirlEnabled ? this.settings.swirlTurns : 0
+    }
+
+    private advanceSwirl(dt: number): void {
+        if (this.swirlT >= 1) return
+        if (!this.settings.swirlEnabled) {
+            // Выключили посреди водоворота — сразу применяем отложенную палитру.
+            this.swirlT = 1
+        } else {
+            this.swirlT = Math.min(1, this.swirlT + dt / (this.settings.swirlSeconds * 1000))
+        }
+        if (!this.swirlPeakDone && (this.swirlT >= 0.5 || this.swirlT >= 1)) {
+            this.swirlPeakDone = true
+            const pending = this.swirlPending
+            this.swirlPending = null
+            if (pending) {
+                // Новые цвета проступают, пока водоворот раскручивается.
+                this.fadeOverrideMs = this.settings.swirlSeconds * 1000 * SWIRL_FADE_SHARE
+                this.setSilkPalette(pending.colors, pending.weights, false)
+                log('водоворот: пик — палитра нового трека', pending.colors)
             }
+        }
+    }
+
+    // Центр обложки на экране — центр всех эффектов. Положение читается не
+    // чаще раза в COVER_RECT_INTERVAL_MS, между чтениями центр плавно догоняет цель.
+    //
+    // getBoundingClientRect, вызванный посреди кадра, заставляет браузер сразу
+    // пересчитать стили и раскладку, если DOM успел измениться (в Яндекс Музыке
+    // он меняется постоянно: прогресс-бар, тексты, другие аддоны). На огромном
+    // DOM плеера это миллисекунды, и раз в полсекунды кадр опаздывал. Поэтому
+    // чтение отложено в простой главного потока (requestIdleCallback): там
+    // раскладка обычно уже посчитана, а если нет — пересчёт не задерживает кадр.
+    private advanceCenter(dt: number): void {
+        this.coverRectElapsed += dt
+        if (this.coverRectElapsed >= COVER_RECT_INTERVAL_MS && !this.coverRectPending) {
+            this.coverRectElapsed = 0
+            this.coverRectPending = true
+            const read = (): void => {
+                this.coverRectPending = false
+                if (this.isAttached) this.readCoverRect()
+            }
+            if (typeof requestIdleCallback === 'function') requestIdleCallback(read, { timeout: COVER_RECT_INTERVAL_MS * 2 })
+            else window.setTimeout(read, 0)
+        }
+        const k = 1 - Math.exp(-dt / CENTER_SMOOTH_MS)
+        this.centerX += (this.centerTargetX - this.centerX) * k
+        this.centerY += (this.centerTargetY - this.centerY) * k
+    }
+
+    private readCoverRect(): void {
+        if (!this.coverElement?.isConnected) this.coverElement = this.findCover()
+        const box = this.container.getBoundingClientRect()
+        const cover = this.coverElement?.getBoundingClientRect()
+        if (cover && cover.width > 0 && box.width > 0 && box.height > 0) {
+            this.centerTargetX = (cover.left + cover.width / 2 - box.left) / box.width
+            // В буфере WebGL ось y направлена вверх.
+            this.centerTargetY = 1 - (cover.top + cover.height / 2 - box.top) / box.height
+        } else {
+            this.centerTargetX = 0.5
+            this.centerTargetY = 0.5
+        }
+    }
+
+    // Раскладывает источники звука по выбранным эффектам и продвигает
+    // ударные эффекты на dt мс.
+    private advanceMusicFx(dt: number, drive: MusicDrive): void {
+        const acc = this.fxLevel
+        for (const key of Object.keys(acc) as FxLevelEffect[]) acc[key] = 0
+        // Старение волн.
+        for (const r of this.ripples) r.age += dt / 1000
+        if (this.ripples.length > 0 && this.ripples[0].age >= RHYTHM_RIPPLE_LIFE) this.ripples = this.ripples.filter(r => r.age < RHYTHM_RIPPLE_LIFE)
+        this.hat *= Math.exp(-dt / RHYTHM_HAT_DECAY_MS)
+
+        const fx = this.settings.fx
+        for (const src of FX_SOURCES) {
+            const { effect, amount } = fx[src]
+            if (amount <= 0) continue
+            const level = drive.level[src]
+            const hits = drive.hits[src]
+            switch (effect) {
+                case 'ripple':
+                    // Несколько ударов за кадр — одна волна.
+                    if (hits > 0) {
+                        if (this.ripples.length >= RIPPLE_SLOTS) this.ripples.shift()
+                        this.ripples.push({ age: 0, amp: amount })
+                    }
+                    break
+                case 'jitter':
+                    if (hits > 0) {
+                        this.hat = Math.max(this.hat, amount)
+                        this.hatSeed = Math.random() * 1000
+                    }
+                    break
+                case 'shift':
+                    this.colorShiftTarget += hits * RHYTHM_ONSET_SHIFT * amount
+                    break
+                case 'melt':
+                case 'surge':
+                    // Только «больше обычного»: тишина не делает ткань жёстче и не тормозит.
+                    acc[effect] += Math.max(0, level) * amount
+                    break
+                case 'none':
+                    break
+                default:
+                    acc[effect] += level * amount
+            }
+        }
+        // Сдвиг цветов держим в пределах [0, 2): шейдер всё равно берёт его по
+        // модулю 2, а точность float не теряется.
+        if (this.colorShiftTarget >= 2) {
+            this.colorShiftTarget -= 2
+            this.colorShift -= 2
+        }
+        this.colorShift += (this.colorShiftTarget - this.colorShift) * (1 - Math.exp(-dt / RHYTHM_SHIFT_MS))
+        this.toneSat = clampNumber(1 + RHYTHM_TONE_SAT * acc.saturation, 0.6, 1.5)
+        this.lumBoost = clampNumber(1 + FX_BRIGHTNESS_GAIN * acc.brightness, 0.6, 1.5)
+    }
+
+    private update(dt: number): void {
+        const drive = this.musicDrive(dt)
+        this.lastDrive = drive
+        this.advanceMusicFx(dt, drive)
+        this.advanceSwirl(dt)
+        this.advanceCenter(dt)
+        // Громче обычного — течение быстрее, тише — медленнее; кик даёт короткий
+        // рывок вперёд. Меняется скорость накопления времени, поэтому без рывков.
+        const d = this.fxLevel.speed
+        const flowDt = dt * Math.max(0.2, 1 + (d > 0 ? RHYTHM_FLOW_UP : RHYTHM_FLOW_DOWN) * d) * (1 + RHYTHM_KICK_SURGE * this.fxLevel.surge)
+        this.advanceSpeedTransition(dt)
+        this.silkTime += (flowDt / 1000) * this.currentSpeed * SILK_TIME_SCALE
+        if (this.silkMix < 1) {
+            this.silkMix = Math.min(1, this.silkMix + dt / this.effectiveFadeMs)
+            if (this.silkMix >= 1) this.fadeOverrideMs = null
         }
     }
 
     // -------------------------------------------------------------------------
     // WebGL2-рендер
     // -------------------------------------------------------------------------
-    private draw(time: number): void {
+
+    // Юниформы, нужные и для расчёта полей, и для основного прохода.
+    private setFieldUniforms(u: SilkUniforms, spread: number): void {
         const gl = this.gl
-        const width = this.container.clientWidth || window.innerWidth
-        const height = this.container.clientHeight || window.innerHeight
+        const s = this.settings
+        gl.uniform2f(u.res, this.canvas.width, this.canvas.height)
+        gl.uniform2f(u.fieldRes, this.fieldWidth, this.fieldHeight)
+        gl.uniform1f(u.time, this.silkTime)
+        gl.uniform1f(u.flow, s.silkFlow)
+        gl.uniform1f(u.scale, s.silkScale)
+        gl.uniform1f(u.spread, spread)
+        gl.uniform2fv(u.ripples, this.rippleUniform)
+        gl.uniform1f(u.swirl, this.swirlAngle + FX_TWIST_GAIN * this.fxLevel.twist)
+        gl.uniform2f(u.center, this.centerX, this.centerY)
+    }
 
-        // --- Цвет фона (рисуется на bgDiv, не на WebGL-канвасе) ---
-        // Кривая бленда фона — одна из семейства кривых блобов:
-        // rawT = clamp(backgroundMix - backgroundColorOffset), затем smoothstep.
-        // Пока backgroundMix < backgroundColorOffset, фон держит предыдущий цвет
-        // (rawT <= 0 → blendHex = a). Это и есть синхронизация с волной блобов:
-        // фон «просыпается» в середине волны и финиширует одновременно со всеми.
-        if (this.backgroundColor !== this.targetBackgroundColor) {
-            this.backgroundMix = Math.min(1, this.backgroundMix + this.lastDt / this.effectiveFadeMs)
-            const shifted = this.backgroundMix - this.backgroundColorOffset
-            const clamped = shifted < 0 ? 0 : shifted > 1 ? 1 : shifted
-            const rawT = clamped * clamped * (3 - 2 * clamped) // smoothstep
-            if (clamped > 0) {
-                this.backgroundColor = blendHex(this.backgroundColor, this.targetBackgroundColor, rawT)
-            }
-            if (this.backgroundMix >= 1) this.backgroundColor = this.targetBackgroundColor
-        }
-        this.bgDiv.style.backgroundColor = this.backgroundColor
+    // Кадр «Шёлка». В двухпроходном режиме сначала поля шума в уменьшенную
+    // текстуру, затем полноэкранный проход с освещением; иначе — один проход.
+    private draw(): void {
+        const gl = this.gl
+        const s = this.settings
+        const lv = this.fxLevel
+        // «Расплывание»: складки сглаживаются, цвета перетекают шире.
+        const spread = Math.min(1, lv.melt)
+        // Волны: (радиус кольца в долях высоты, сила), пустые слоты — сила 0.
+        const rip = this.rippleUniform
+        rip.fill(0)
+        this.ripples.forEach((r, i) => {
+            const fade = 1 - r.age / RHYTHM_RIPPLE_LIFE
+            rip[i * 2] = r.age * RHYTHM_RIPPLE_SPEED
+            rip[i * 2 + 1] = RHYTHM_RIPPLE_AMP * r.amp * fade * fade
+        })
 
-        if (this.isSilk) {
-            this.drawSilk()
-            return
-        }
-        // --- Очищаем WebGL-канвас в полностью прозрачный ---
-        gl.clearColor(0, 0, 0, 0)
-        gl.clear(gl.COLOR_BUFFER_BIT)
+        gl.disable(gl.BLEND)
+        gl.bindVertexArray(this.silkVao)
+        const gpuQuery = this.beginGpuTimer()
+        const tracing = this.trace !== null
+        const tField = tracing ? performance.now() : 0
 
-        // --- Смешивание: source-over (соответствует исходному ctx.globalCompositeOperation) ---
-        gl.enable(gl.BLEND)
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
-
-        gl.useProgram(this.program)
-        gl.bindVertexArray(this.vao)
-
-        // Глобальные юниформы
-        gl.uniform2f(this.uResolution, width, height)
-        // u_time — секунды от старта анимации, используется для анимации FBM в шейдере.
-        gl.uniform1f(this.uTime, this.animationTime / 1000)
-        // u_aspect — отношение сторон, чтобы круглые блобы оставались круглыми
-        // на широких экранах (без этого радиальная маска вытягивается в эллипс).
-        gl.uniform1f(this.uAspect, height > 0 ? width / height : 1)
-
-        // Матрица поворота (column-major для uniformMatrix2fv):
-        //   [ cos  -sin ]     col-major → [cos, sin, -sin, cos]
-        //   [ sin   cos ]
-        const angle = time * CANVAS_ROTATION_RAD_PER_MS
-        const cos = Math.cos(angle)
-        const sin = Math.sin(angle)
-        gl.uniformMatrix2fv(this.uRotation, false, [cos, sin, -sin, cos])
-
-        for (const blob of this.blobs) {
-            // blob.phaseX/blob.phaseY уже накоплены с учётом dt*speed в updateBlobs() —
-            // абсолютное время здесь больше не участвует (см. комментарий в updateBlobs).
-            const x = blob.baseX + Math.sin(blob.phaseX) * blob.orbitX
-            const y = blob.baseY + Math.cos(blob.phaseY) * blob.orbitY
-            const r = blob.currentRadius
-
-            gl.uniform2f(this.uBlobCenter, x, y)
-            gl.uniform1f(this.uBlobRadius, r)
-
-            // Смешивание цвета — повторяет исходный подход с двумя текстурами и globalAlpha:
-            // u_prevColor = старый цвет (blob.color, начало перехода)
-            // u_color     = новый цвет (blob.targetColor, конец перехода)
-            // u_blendT    = фактор смешивания до smoothstep (0 = старый, 1 = новый)
-            let blendT: number
-            if (blob.color !== blob.targetColor) {
-                const rawT = Math.max(0, Math.min(1, blob.colorMix - blob.colorOffset))
-                blendT = rawT * rawT * (3 - 2 * rawT) // smoothstep
-            } else {
-                blendT = 1.0
-            }
-
-            const [pr, pg, pb] = hexToRgbFloat(blob.color)
-            const [cr, cg, cb] = hexToRgbFloat(blob.targetColor)
-            gl.uniform3f(this.uPrevColor, pr, pg, pb)
-            gl.uniform3f(this.uColor, cr, cg, cb)
-            gl.uniform1f(this.uBlendT, blendT)
-
-            // Рисуем один quad (TRIANGLE_STRIP, 4 вершины)
-            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+        if (this.fieldProgram && this.fieldU) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.fieldFramebuffer)
+            gl.viewport(0, 0, this.fieldWidth, this.fieldHeight)
+            gl.useProgram(this.fieldProgram)
+            this.setFieldUniforms(this.fieldU, spread)
+            gl.drawArrays(gl.TRIANGLES, 0, 3)
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+            gl.activeTexture(gl.TEXTURE0)
+            gl.bindTexture(gl.TEXTURE_2D, this.fieldTexture)
         }
 
+        const tShade = tracing ? performance.now() : 0
+        if (tracing) this.lastFieldMs = tShade - tField
+        const u = this.silkU
+        gl.viewport(0, 0, this.canvas.width, this.canvas.height)
+        gl.useProgram(this.silkProgram)
+        this.setFieldUniforms(u, spread)
+        gl.uniform1f(u.mix, this.silkMix)
+        // Складки сглаживаются на басах и во время водоворота: туго закрученные
+        // полосы складок иначе рябили бы.
+        const folds = clampNumber(s.silkFolds * (1 + FX_FOLDS_GAIN * lv.folds), 0, 1)
+        gl.uniform1f(u.fold, folds * (1 - RHYTHM_SILK_SPREAD_FOLD * spread) * (1 - 0.7 * this.swirlEnvelope))
+        gl.uniform1f(u.sat, s.silkSaturation * this.toneSat)
+        gl.uniform1f(u.lum, s.silkBrightness * this.lumBoost)
+        gl.uniform1f(u.gloss, s.silkGloss * Math.max(0, 1 + FX_GLOSS_GAIN * lv.gloss))
+        gl.uniform2f(u.hat, RHYTHM_HAT_FOLD * this.hat, this.hatSeed % 100)
+        // Сдвиг оттенка: поворот цвета в плоскости a/b OKLab (светлота не меняется).
+        const hue = FX_HUE_GAIN * lv.hue
+        gl.uniform2f(u.hue, Math.cos(hue), Math.sin(hue))
+        // Насыщенность/контраст/яркость из фильтра настроек — одной матрицей.
+        gl.uniformMatrix3fv(u.post, false, this.compiledFilter.matrix)
+        gl.uniform3fv(u.postOffset, this.compiledFilter.offset)
+        gl.uniform1f(u.shift, this.colorShift)
+        // Направление складок и сдвиг дизеринга одинаковы для всех пикселей —
+        // считаем их здесь один раз, а не в шейдере на каждый пиксель.
+        const ang = 0.6 + 0.25 * Math.sin(this.silkTime * (0.04 + 0.12 * s.silkFlow) * 0.7)
+        gl.uniform2f(u.dir, Math.cos(ang), Math.sin(ang))
+        const ditherStep = (Math.floor(this.silkTime * 60) % 64) * 5.588238
+        gl.uniform2f(u.dither, ditherStep, ditherStep)
+        if (this.paletteDirty) {
+            gl.uniform3fv(u.pal, this.silkPal)
+            gl.uniform3fv(u.prev, this.silkPrev)
+            gl.uniform2fv(u.stops, this.silkStops)
+            gl.uniform2fv(u.prevStops, this.silkPrevStops)
+            this.paletteDirty = false
+        }
+        gl.drawArrays(gl.TRIANGLES, 0, 3)
+        if (tracing) this.lastShadeMs = performance.now() - tShade
+        this.endGpuTimer(gpuQuery)
         gl.bindVertexArray(null)
         gl.useProgram(null)
+    }
+
+    // -------------------------------------------------------------------------
+    // Консольная отладка (команды c2a.* — см. debug.ts)
+    // -------------------------------------------------------------------------
+
+    private traceFrame(trace: RenderTrace, time: number, updMs: number): TraceFrame {
+        const lv = this.fxLevel
+        const fx = this.settings.fx
+        const hits = this.lastDrive
+            ? FX_SOURCES.filter(src => this.lastDrive!.hits[src] > 0 && fx[src].amount > 0)
+                  .map(src => `${src}→${fx[src].effect}`)
+                  .join(' ')
+            : ''
+        const r2 = (v: number): number => Math.round(v * 100) / 100
+        return trace.frame(time, {
+            upd: r2(updMs),
+            field: 0,
+            shade: 0,
+            cpu: 0,
+            gpu: null,
+            res: `${this.canvas.width}×${this.canvas.height}`,
+            focused: this.windowFocused,
+            melt: r2(lv.melt),
+            speed: r2(lv.speed),
+            surge: r2(lv.surge),
+            hits,
+            swirl: r2(this.swirlT),
+            ripples: this.ripples.length,
+            mix: r2(this.silkMix),
+        })
+    }
+
+    private finishTrace(): void {
+        const trace = this.trace
+        const done = this.traceDone
+        this.trace = null
+        this.traceDone = null
+        if (!trace) return
+        const report = trace.finish({
+            разрешение: `${this.canvas.width}×${this.canvas.height} (${this.resolutionFactor === 1 ? '1×' : this.resolutionFactor === 0.5 ? '½' : '¼'})`,
+            'ограничение FPS': this.debugCap ?? this.settings.maxFps,
+            'окно в фокусе': this.windowFocused ? 'да' : 'нет',
+            'таймеры/с': this.timerRate > 0 ? Math.round(this.timerRate) : 'не замерялось',
+            'режим рендера': this.fieldProgram ? 'два прохода (поля 1/4)' : 'один проход',
+            'замер GPU': this.gpuTimer ? 'есть' : 'драйвер не даёт',
+        })
+        done?.(report)
+    }
+
+    // Объект для debug.ts: всё, что нужно консольным командам, без доступа
+    // к приватным полям снаружи.
+    debugApi(): BackgroundDebugApi {
+        return {
+            state: () => this.debugState(),
+            gl: () => this.debugGl(),
+            palette: () => ({
+                источник: this.settings.paletteSource,
+                обложка: this.lastAppliedSrc,
+                цвета: [...this.basePalette],
+                доли: this.paletteWeights.map(w => +w.toFixed(3)),
+                'топ-2 для смеси': [...this.coverTopPalette],
+                'переход 0..1': +this.silkMix.toFixed(3),
+                'длительность перехода, мс': Math.round(this.effectiveFadeMs),
+                'ждёт пика водоворота': this.swirlPending?.colors ?? null,
+                'шейдер OKLab (6 слотов)': Array.from({ length: SILK_PALETTE_SIZE }, (_, i) =>
+                    Array.from(this.silkPal.slice(i * 3, i * 3 + 3)).map(v => +v.toFixed(3)),
+                ),
+                'границы полос': Array.from({ length: SILK_PALETTE_SIZE }, (_, i) => [
+                    +this.silkStops[i * 2].toFixed(3),
+                    +this.silkStops[i * 2 + 1].toFixed(3),
+                ]),
+            }),
+            cover: () => this.debugCover(),
+            rhythm: () => ({
+                связь: this.rhythm.debugState(),
+                маршруты: Object.fromEntries(FX_SOURCES.map(src => [src, `${this.settings.fx[src].effect} × ${this.settings.fx[src].amount}`])),
+                'уровневые эффекты сейчас': Object.fromEntries(Object.entries(this.fxLevel).map(([k, v]) => [k, +v.toFixed(3)])),
+                'волн в полёте': this.ripples.length,
+                дрожь: +this.hat.toFixed(3),
+                'сдвиг цветов': +this.colorShift.toFixed(3),
+            }),
+            trace: (seconds, onDone) => {
+                if (this.trace) return false
+                this.trace = new RenderTrace(seconds * 1000)
+                this.traceDone = onDone
+                // Трассировка без рисования бессмысленна — снимаем паузу.
+                this.debugPaused = false
+                return true
+            },
+            isTracing: () => this.trace !== null,
+            setResolution: mode => {
+                this.debugRes = mode
+                this.resize()
+                return `${this.canvas.width}×${this.canvas.height}`
+            },
+            setCap: fps => {
+                this.debugCap = fps
+            },
+            setFpsOverlay: on => {
+                this.applySettings({ ...this.settings, showFps: on })
+            },
+            pause: () => {
+                this.debugPaused = true
+            },
+            resume: () => {
+                this.debugPaused = false
+            },
+            // Кадры рисуются сразу, без rAF: на паузе браузер может почти не
+            // вызывать rAF, раз холст не меняется.
+            step: frames => {
+                this.debugPaused = true
+                for (let i = 0; i < frames; i++) {
+                    this.update(1000 / 60)
+                    this.draw()
+                }
+            },
+            swirl: () => {
+                const wasT = this.swirlT
+                this.startSwirl()
+                // Палитра «нового трека» — та же, чтобы видеть саму закрутку.
+                if (this.swirlT === 0 && wasT >= 1) this.swirlPending = { colors: [...this.basePalette], weights: [...this.paletteWeights] }
+                return this.settings.swirlEnabled ? 'водоворот запущен' : 'водоворот выключен в настройках'
+            },
+            ripple: amp => {
+                if (this.ripples.length >= RIPPLE_SLOTS) this.ripples.shift()
+                this.ripples.push({ age: 0, amp })
+            },
+            jitter: amp => {
+                this.hat = amp
+                this.hatSeed = Math.random() * 1000
+            },
+            shift: amount => {
+                this.colorShiftTarget += amount
+            },
+            resetAuto: () => {
+                this.autoHalf = false
+                this.inactiveHalf = false
+                this.inactiveNotGpu = false
+                this.autoProbe = null
+                this.autoCooldownUntil = 0
+                this.autoUpWindows = AUTO_RES_UP_WINDOWS
+                this.autoLowWindows = this.autoGoodWindows = 0
+                this.autoWindowStart = 0
+                this.debugRes = null
+                this.debugCap = null
+                this.resize()
+            },
+            reloadPalette: () => this.applyPaletteFromSource(true),
+        }
+    }
+
+    private debugState(): Record<string, unknown> {
+        const s = this.settings
+        return {
+            аддон: { включён: s.enabled && !this.disabled, прикреплён: this.isAttached, пауза: this.debugPaused, трассировка: this.trace !== null },
+            окно: {
+                фокус: this.windowFocused,
+                'document.hasFocus()': typeof document.hasFocus === 'function' ? document.hasFocus() : null,
+                visibility: document.visibilityState,
+                devicePixelRatio: window.devicePixelRatio,
+                контейнер: `${this.container.clientWidth}×${this.container.clientHeight}`,
+            },
+            рендер: {
+                буфер: `${this.canvas.width}×${this.canvas.height}`,
+                'текстура полей': this.fieldProgram ? `${this.fieldWidth}×${this.fieldHeight} RGBA32F` : 'однопроходный режим',
+                'доля разрешения': this.resolutionFactor,
+                пресет: s.perfPreset,
+                'режим разрешения': s.silkResolution,
+                'переопределено из консоли': { разрешение: this.debugRes, 'ограничение FPS': this.debugCap },
+                'ограничение FPS': s.maxFps,
+                'CSS-фильтр холста': this.compiledFilter.css || '(нет, фильтр в шейдере)',
+            },
+            'авто-разрешение': {
+                autoHalf: this.autoHalf,
+                'неактивное окно → ½': this.inactiveHalf,
+                'неактивное, упор не в GPU': this.inactiveNotGpu,
+                проверка: this.autoProbe,
+                'пауза попыток до, с': this.autoCooldownUntil > 0 ? +((this.autoCooldownUntil - performance.now()) / 1000).toFixed(1) : 0,
+                'окон до попытки полного': this.autoUpWindows,
+            },
+            замеры: {
+                'GPU сглаженное, мс': +this.gpuRecentMs.toFixed(2),
+                'таймеры/с': Math.round(this.timerRate),
+                счётчик: this.fpsElement?.textContent ?? null,
+            },
+            анимация: {
+                скорость: +this.currentSpeed.toFixed(3),
+                'время ткани': +this.silkTime.toFixed(2),
+                играет: this.isPlayerPlaying(),
+                водоворот: { t: +this.swirlT.toFixed(3), пикПройден: this.swirlPeakDone, угол: +this.swirlAngle.toFixed(2) },
+                'центр (обложка)': [+this.centerX.toFixed(3), +this.centerY.toFixed(3)],
+            },
+            настройки: { ...s },
+        }
+    }
+
+    private debugGl(): Record<string, unknown> {
+        const gl = this.gl
+        const info = gl.getExtension('WEBGL_debug_renderer_info')
+        const attrs = gl.getContextAttributes()
+        return {
+            renderer: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+            vendor: info ? gl.getParameter(info.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
+            version: gl.getParameter(gl.VERSION),
+            glsl: gl.getParameter(gl.SHADING_LANGUAGE_VERSION),
+            'контекст потерян': gl.isContextLost(),
+            'атрибуты контекста': attrs,
+            MAX_TEXTURE_SIZE: gl.getParameter(gl.MAX_TEXTURE_SIZE),
+            MAX_VIEWPORT_DIMS: Array.from(gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array),
+            'двухпроходный режим': this.fieldProgram !== null,
+            'замер времени GPU': this.gpuTimer !== null,
+            'ошибка GL сейчас': gl.getError(),
+            расширения: gl.getSupportedExtensions(),
+        }
+    }
+
+    // Подбор цветов текущей обложки заново, с подробностями (семейства, оценки).
+    private async debugCover(): Promise<{ url: string; palette: CoverPalette; info: AccentDebug | null; ms: number } | string> {
+        const img = this.coverElement?.isConnected ? this.coverElement : this.findCover()
+        const url = this.lastAppliedSrc ?? (img ? this.pickCoverUrl(img) : '')
+        if (!url) return 'обложка не найдена'
+        const cors = new Image()
+        cors.crossOrigin = 'anonymous'
+        cors.referrerPolicy = 'no-referrer'
+        await new Promise<void>((resolve, reject) => {
+            cors.onload = () => resolve()
+            cors.onerror = () => reject(new Error('обложка не загрузилась (CORS?)'))
+            cors.src = url
+        })
+        const scale = Math.min(1, COVER_SAMPLE_SIDE / Math.max(cors.naturalWidth, cors.naturalHeight, 1))
+        const bitmap = await createImageBitmap(cors, {
+            resizeWidth: Math.max(1, Math.round(cors.naturalWidth * scale)),
+            resizeHeight: Math.max(1, Math.round(cors.naturalHeight * scale)),
+            resizeQuality: 'high',
+        })
+        let info: AccentDebug | null = null
+        const t0 = performance.now()
+        const palette = extractAccentPalette(bitmap, d => (info = d))
+        const ms = performance.now() - t0
+        bitmap.close()
+        return { url, palette, info, ms: +ms.toFixed(2) }
     }
 
     // -------------------------------------------------------------------------
     // MutationObserver на обложку
     // -------------------------------------------------------------------------
-
-    // Кадр «Шёлка»: один полноэкранный треугольник, непрозрачный, без смешивания.
-    private drawSilk(): void {
-        const gl = this.gl
-        const u = this.silkU
-        const s = this.settings
-        gl.disable(gl.BLEND)
-        gl.useProgram(this.silkProgram)
-        gl.bindVertexArray(this.silkVao)
-        gl.uniform2f(u.res, this.canvas.width, this.canvas.height)
-        gl.uniform1f(u.time, this.silkTime)
-        gl.uniform1f(u.mix, this.silkMix)
-        gl.uniform1f(u.flow, s.silkFlow)
-        gl.uniform1f(u.fold, s.silkFolds)
-        gl.uniform1f(u.sat, s.silkSaturation)
-        gl.uniform1f(u.lum, s.silkBrightness)
-        gl.uniform3fv(u.pal, this.silkPal)
-        gl.uniform3fv(u.prev, this.silkPrev)
-        gl.drawArrays(gl.TRIANGLES, 0, 3)
-        gl.bindVertexArray(null)
-        gl.useProgram(null)
-    }
 
     private observeCover(): void {
         if (typeof MutationObserver !== 'undefined') {
@@ -1705,4 +2208,26 @@ export class CanvasBackground {
             log('observeCover: MutationObserver unavailable')
         }
     }
+}
+
+export type BackgroundDebugApi = {
+    state(): Record<string, unknown>
+    gl(): Record<string, unknown>
+    palette(): Record<string, unknown>
+    cover(): Promise<{ url: string; palette: CoverPalette; info: AccentDebug | null; ms: number } | string>
+    rhythm(): Record<string, unknown>
+    trace(seconds: number, onDone: (report: TraceReport) => void): boolean
+    isTracing(): boolean
+    setResolution(mode: SilkResolution | null): string
+    setCap(fps: number | null): void
+    setFpsOverlay(on: boolean): void
+    pause(): void
+    resume(): void
+    step(frames: number): void
+    swirl(): string
+    ripple(amp: number): void
+    jitter(amp: number): void
+    shift(amount: number): void
+    resetAuto(): void
+    reloadPalette(): void
 }

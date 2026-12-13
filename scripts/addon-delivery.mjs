@@ -96,16 +96,56 @@ async function preserveClientSettings(targetDir, stagingDir) {
     return true
 }
 
-async function assertTargetCanBeReplaced(targetDir) {
+// Поля, которыми PulseSync помечает аддон, установленный из магазина.
+const STORE_METADATA_FIELDS = ['installSource', 'storeReleaseChannel', 'storeAddonId']
+
+// Поля магазина из установленного аддона или null, если он не из магазина.
+async function readStoreIdentity(targetDir) {
     const metadataPath = path.join(targetDir, 'metadata.json')
-    if (!(await pathExists(metadataPath))) return
+    if (!(await pathExists(metadataPath))) return null
 
     const metadata = await readJson(metadataPath)
-    if (metadata.installSource === 'store' && process.env.PULSESYNC_ALLOW_STORE_ADDON_OVERWRITE !== '1') {
-        throw new Error(
-            'Refusing to overwrite a store-managed addon. Change directoryName or set PULSESYNC_ALLOW_STORE_ADDON_OVERWRITE=1 explicitly.',
-        )
-    }
+    if (metadata.installSource !== 'store') return null
+    return Object.fromEntries(STORE_METADATA_FIELDS.filter(key => key in metadata).map(key => [key, metadata[key]]))
+}
+
+// Аддон из магазина можно перезаписать, только если это тот же аддон
+// (storeAddonId в addon.config.mjs совпадает) или разрешено явно.
+function assertTargetCanBeReplaced(storeIdentity, addonConfig) {
+    if (!storeIdentity) return
+    const ownStoreAddonId = String(addonConfig.storeAddonId || '').trim()
+    if (ownStoreAddonId && ownStoreAddonId === String(storeIdentity.storeAddonId || '').trim()) return
+    if (process.env.PULSESYNC_ALLOW_STORE_ADDON_OVERWRITE === '1') return
+    throw new Error(
+        'Refusing to overwrite a store-managed addon. Set storeAddonId in addon.config.mjs to this addon store id, ' +
+            'change directoryName or set PULSESYNC_ALLOW_STORE_ADDON_OVERWRITE=1 explicitly.',
+    )
+}
+
+// Переносит поля магазина в новую metadata.json, чтобы PulseSync
+// продолжал считать аддон установленным из магазина.
+async function preserveStoreIdentity(storeIdentity, stagingDir) {
+    if (!storeIdentity) return false
+    const metadataPath = path.join(stagingDir, 'metadata.json')
+    const metadata = await readJson(metadataPath)
+    await fs.writeFile(metadataPath, `${JSON.stringify({ ...metadata, ...storeIdentity }, null, 4)}\n`, 'utf8')
+    return true
+}
+
+// Каталог, куда ставить сборку. PulseSync хранит аддон, установленный из
+// магазина, в папке с его id в магазине, а не в directoryName. Если такая
+// копия есть, обновляем её — иначе клиент продолжит грузить старую сборку.
+async function resolveTargetDirectoryName(targetRoot, addonConfig) {
+    const directoryName = normalizeDirectoryName(addonConfig.directoryName)
+    const storeAddonId = String(addonConfig.storeAddonId || '').trim()
+    if (!storeAddonId) return directoryName
+
+    const storeDirectoryName = normalizeDirectoryName(storeAddonId)
+    const storeMetadataPath = path.join(targetRoot, storeDirectoryName, 'metadata.json')
+    if (!(await pathExists(storeMetadataPath))) return directoryName
+    const metadata = await readJson(storeMetadataPath).catch(() => null)
+    if (metadata?.installSource === 'store' && String(metadata.storeAddonId || '').trim() === storeAddonId) return storeDirectoryName
+    return directoryName
 }
 
 export async function notifyClient(directoryName) {
@@ -153,13 +193,15 @@ export function formatDeliveryResult(result) {
     }
     if (result.client.status === 'unsupported')
         return `${result.name}: установлен. Обновите PulseSync — клиент не поддерживает перезагрузку для разработки.`
+    if (result.client.status === 'rejected' && result.storeIdentityPreserved)
+        return `${result.name}: обновлён как аддон из магазина. PulseSync не перезагружает такие аддоны сам — перезапустите Яндекс Музыку.`
     if (result.client.status === 'rejected') return `${result.name}: PulseSync отклонил перезагрузку: ${result.client.reason}`
     return `${result.name}: установлен. PulseSync пока недоступен.`
 }
 
 export async function deliverAddon(sourceDir, addonConfig, rootDir) {
-    const directoryName = normalizeDirectoryName(addonConfig.directoryName)
     const targetRoot = path.resolve(getPulseSyncAddonsDir())
+    const directoryName = await resolveTargetDirectoryName(targetRoot, addonConfig)
     const targetDir = path.join(targetRoot, directoryName)
     const transactionRoot = path.join(targetRoot, '.pulsesync-dev-staging')
     const transactionId = `${directoryName}-${process.pid}-${Date.now()}`
@@ -169,11 +211,13 @@ export async function deliverAddon(sourceDir, addonConfig, rootDir) {
 
     const metadata = await validateSource(resolvedSourceDir, addonConfig)
     await fs.mkdir(transactionRoot, { recursive: true })
-    await assertTargetCanBeReplaced(targetDir)
+    const storeIdentity = await readStoreIdentity(targetDir)
+    assertTargetCanBeReplaced(storeIdentity, addonConfig)
     await fs.cp(resolvedSourceDir, stagingDir, { recursive: true, force: true })
     await copyLocalModules(rootDir, stagingDir)
     await fs.rm(path.join(stagingDir, SETTINGS_FILENAME), { force: true })
     const settingsPreserved = await preserveClientSettings(targetDir, stagingDir)
+    const storeIdentityPreserved = await preserveStoreIdentity(storeIdentity, stagingDir)
 
     let targetMoved = false
     try {
@@ -193,9 +237,11 @@ export async function deliverAddon(sourceDir, addonConfig, rootDir) {
     const client = await notifyClient(directoryName)
     return {
         client,
+        configDirectoryName: normalizeDirectoryName(addonConfig.directoryName),
         directoryName,
         name: String(metadata.name || directoryName),
         settingsPreserved,
+        storeIdentityPreserved,
         targetDir,
     }
 }

@@ -13,11 +13,7 @@ div[data-test-id='FULLSCREEN_PLAYER_MODAL'].canvas-mode::after {
     pointer-events: none;
 }
 
-.c2a-bg-div {
-    z-index: 1 !important;
-}
-
-div[data-test-id='FULLSCREEN_PLAYER_MODAL'].canvas-mode > :not(.c2a-canvas-bg):not(.c2a-bg-div):not(.c2a-fps) {
+div[data-test-id='FULLSCREEN_PLAYER_MODAL'].canvas-mode > :not(.c2a-canvas-bg):not(.c2a-fps) {
     position: relative;
     z-index: 3;
 }
@@ -32,14 +28,7 @@ div[data-test-id='FULLSCREEN_PLAYER_MODAL'].canvas-mode > :not(.c2a-canvas-bg):n
     display: block !important;
 }
 
-.ps-apple-cover-host.canvas-mode > .c2a-bg-div {
-    position: absolute !important;
-    inset: 0 !important;
-    z-index: 1 !important;
-    pointer-events: none !important;
-}
-
-.ps-apple-cover-host.canvas-mode > :not(.c2a-canvas-bg):not(.c2a-bg-div):not(.c2a-fps) {
+.ps-apple-cover-host.canvas-mode > :not(.c2a-canvas-bg):not(.c2a-fps) {
     position: relative;
     z-index: 3 !important;
 }
@@ -49,7 +38,7 @@ div[data-test-id='FULLSCREEN_PLAYER_MODAL'].canvas-mode > :not(.c2a-canvas-bg):n
     z-index: 10 !important;
 }
 
-.ps-apple-cover-host > :not(.ps-apple-cover-bg):not(.c2a-canvas-bg):not(.c2a-bg-div):not(.c2a-fps) {
+.ps-apple-cover-host > :not(.ps-apple-cover-bg):not(.c2a-canvas-bg):not(.c2a-fps) {
     z-index: 1;
     position: relative;
 }
@@ -61,7 +50,7 @@ div[data-test-id='FULLSCREEN_PLAYER_MODAL'].canvas-mode > :not(.c2a-canvas-bg):n
     z-index: 10;
     padding: 4px 8px;
     border-radius: 6px;
-    background: rgba(0, 0, 0, 0.45);
+    background: rgba(0, 0, 0, 0.6);
     color: rgba(255, 255, 255, 0.85);
     font:
         12px/1 ui-monospace,
@@ -71,6 +60,4 @@ div[data-test-id='FULLSCREEN_PLAYER_MODAL'].canvas-mode > :not(.c2a-canvas-bg):n
     font-variant-numeric: tabular-nums;
     pointer-events: none;
     visibility: visible;
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
 }

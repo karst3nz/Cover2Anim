@@ -14,6 +14,7 @@ declare const addonConfig: {
     allowedUrls: string[]
     supportedVersions: string[]
     cssScope?: 'addon' | 'global'
+    storeAddonId?: string
 }
 
 export default addonConfig

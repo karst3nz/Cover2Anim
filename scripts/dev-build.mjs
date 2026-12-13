@@ -75,7 +75,7 @@ async function tick() {
             })
         const config = { ...importedConfig, ...manifest, directoryName: importedConfig.directoryName }
         const directoryName = String(config.directoryName ?? '')
-        if (lastDelivery && directoryName !== lastDelivery.directoryName)
+        if (lastDelivery && directoryName !== lastDelivery.configDirectoryName)
             throw new Error('directoryName changed. Stop dev and move or remove the previous addon installation before restarting.')
         if (!directoryName || directoryName === '.' || directoryName === '..' || /[\\/:]/.test(directoryName))
             throw new Error('Invalid addon directoryName')
