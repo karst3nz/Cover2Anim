@@ -3,13 +3,15 @@ const addonConfig = {
     directoryName: 'cover2anim',
     name: 'Cover2Anim',
     description: 'Создает красивый задний фон для полноэкранного плеера',
-    version: '0.4.0',
+    version: '0.5.0',
     author: 'karst3nz',
     image: 'logo.png',
     banner: 'banner.png',
     libraryLogo: '',
     tags: ['UI'],
-    dependencies: [],
+    dependencies: [
+        '0a9c9c78-85ec-4d29-b2ce-51bdee762b45'
+    ],
     allowedUrls: ['https://avatars.yandex.net'],
     supportedVersions: [],
     requirements: { minHostApi: 1, capabilities: ['lifecycle-v1', 'async-start-v1', 'net-per-addon-v1'] },

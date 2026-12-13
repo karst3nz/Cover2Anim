@@ -132,6 +132,22 @@ async function preserveStoreIdentity(storeIdentity, stagingDir) {
     return true
 }
 
+// Каталог, куда ставить сборку. PulseSync хранит аддон, установленный из
+// магазина, в папке с его id в магазине, а не в directoryName. Если такая
+// копия есть, обновляем её — иначе клиент продолжит грузить старую сборку.
+async function resolveTargetDirectoryName(targetRoot, addonConfig) {
+    const directoryName = normalizeDirectoryName(addonConfig.directoryName)
+    const storeAddonId = String(addonConfig.storeAddonId || '').trim()
+    if (!storeAddonId) return directoryName
+
+    const storeDirectoryName = normalizeDirectoryName(storeAddonId)
+    const storeMetadataPath = path.join(targetRoot, storeDirectoryName, 'metadata.json')
+    if (!(await pathExists(storeMetadataPath))) return directoryName
+    const metadata = await readJson(storeMetadataPath).catch(() => null)
+    if (metadata?.installSource === 'store' && String(metadata.storeAddonId || '').trim() === storeAddonId) return storeDirectoryName
+    return directoryName
+}
+
 export async function notifyClient(directoryName) {
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 2_000)
@@ -184,8 +200,8 @@ export function formatDeliveryResult(result) {
 }
 
 export async function deliverAddon(sourceDir, addonConfig, rootDir) {
-    const directoryName = normalizeDirectoryName(addonConfig.directoryName)
     const targetRoot = path.resolve(getPulseSyncAddonsDir())
+    const directoryName = await resolveTargetDirectoryName(targetRoot, addonConfig)
     const targetDir = path.join(targetRoot, directoryName)
     const transactionRoot = path.join(targetRoot, '.pulsesync-dev-staging')
     const transactionId = `${directoryName}-${process.pid}-${Date.now()}`
@@ -221,6 +237,7 @@ export async function deliverAddon(sourceDir, addonConfig, rootDir) {
     const client = await notifyClient(directoryName)
     return {
         client,
+        configDirectoryName: normalizeDirectoryName(addonConfig.directoryName),
         directoryName,
         name: String(metadata.name || directoryName),
         settingsPreserved,
