@@ -14,18 +14,6 @@ import {
     POSTER_CONTENT_SELECTOR,
     SILK_PALETTE_SIZE,
     SILK_TIME_SCALE,
-    RHYTHM_FLOW_DOWN,
-    RHYTHM_FLOW_UP,
-    RHYTHM_SILK_SPREAD_FOLD,
-    RHYTHM_HAT_DECAY_MS,
-    RHYTHM_HAT_FOLD,
-    RHYTHM_KICK_SURGE,
-    RHYTHM_ONSET_SHIFT,
-    RHYTHM_RIPPLE_AMP,
-    RHYTHM_RIPPLE_LIFE,
-    RHYTHM_RIPPLE_SPEED,
-    RHYTHM_SHIFT_MS,
-    CENTER_SMOOTH_MS,
     AUTO_RES_COOLDOWN_MS,
     AUTO_RES_DOWN_RATIO,
     AUTO_RES_MIN_GAIN,
@@ -38,22 +26,12 @@ import {
     AUTO_RES_UP_RATIO,
     AUTO_RES_UP_WINDOWS,
     AUTO_RES_WINDOW_MS,
-    COVER_RECT_INTERVAL_MS,
-    SWIRL_FADE_SHARE,
-    RHYTHM_TONE_SAT,
-    FX_BRIGHTNESS_GAIN,
-    FX_FOLDS_GAIN,
-    FX_GLOSS_GAIN,
-    FX_HUE_GAIN,
-    FX_TWIST_GAIN,
     INACTIVE_FPS_THRESHOLD,
     INACTIVE_WINDOW_MS,
     INACTIVE_GPU_BOUND_SHARE,
 } from './constants'
 import { COVER_SAMPLE_SIDE, extractAccentPalette, type AccentDebug, type CoverPalette } from './palette'
 import { RenderTrace, type TraceFrame, type TraceReport } from './trace'
-import { emptyFxRecord, FX_SOURCES, type FxLevelEffect, type MusicDrive } from './musicFx'
-import { RhythmLink } from './rhythm'
 import { prepareSilkPalette } from './silkPalette'
 import { log } from './log'
 import {
@@ -79,16 +57,9 @@ const SILK_UNIFORMS = {
     lum: 'u_lum',
     scale: 'u_scale',
     gloss: 'u_gloss',
-    spread: 'u_spread',
-    ripples: 'u_ripples',
-    hat: 'u_hat',
-    shift: 'u_shift',
-    swirl: 'u_swirl',
-    center: 'u_center',
     post: 'u_post',
     postOffset: 'u_postOffset',
     dir: 'u_dir',
-    hue: 'u_hue',
     dither: 'u_dither',
     pal: 'u_pal',
     prev: 'u_prev',
@@ -104,9 +75,6 @@ const DEFAULT_SPEED_TRANSITION_MS = 1000
 // ---------------------------------------------------------------------------
 // CanvasBackground
 // ---------------------------------------------------------------------------
-
-// Сколько волн снейра может идти одновременно (размер массива u_ripples в шейдере).
-const RIPPLE_SLOTS = 3
 
 export class CanvasBackground {
     private container: HTMLElement
@@ -146,54 +114,8 @@ export class CanvasBackground {
     // замедление на паузе не даёт рывка, в отличие от умножения общего времени.
     private silkTime = 0
 
-    // Реакция на музыку: данные Yandex Rhythm, сглаженные по кадрам фона.
-    private readonly rhythm = new RhythmLink()
-    private readonly silentDrive: MusicDrive = { level: emptyFxRecord(), hits: emptyFxRecord() }
-    // Данные Rhythm последнего кадра (для трассировки).
-    private lastDrive: MusicDrive | null = null
-    // Уровневые эффекты этого кадра: сумма уровень × сила всех источников,
-    // направленных в эффект (см. advanceMusicFx).
-    private readonly fxLevel: Record<FxLevelEffect, number> = {
-        melt: 0,
-        speed: 0,
-        surge: 0,
-        saturation: 0,
-        brightness: 0,
-        folds: 0,
-        gloss: 0,
-        hue: 0,
-        twist: 0,
-    }
-    // Ударные эффекты.
-    // Волна от обложки: возраст в секундах и сила (не больше RIPPLE_SLOTS волн).
-    private ripples: { age: number; amp: number }[] = []
-    // Дрожь складок: затухающая сила и случайная фаза последнего удара.
-    private hat = 0
-    private hatSeed = 0
-    // Перетекание цветов: сдвиг по градиенту (сглаженный и целевой), по модулю 2.
-    private colorShift = 0
-    private colorShiftTarget = 0
-    // Смена трека → водоворот: прогресс 0..1 (1 — не идёт). Палитра нового
-    // трека ждёт пика закрутки в swirlPending и применяется на пике.
-    private swirlT = 1
-    private swirlPeakDone = true
-    private swirlPending: { colors: string[]; weights: number[] } | null = null
-    // Своя длительность перехода палитры (мс) для смены цветов на пике водоворота.
-    private fadeOverrideMs: number | null = null
-    // Центр эффектов — центр обложки на экране, в координатах буфера (0..1, y вверх).
-    private centerX = 0.5
-    private centerY = 0.5
-    private centerTargetX = 0.5
-    private centerTargetY = 0.5
-    private coverRectElapsed = Infinity
-    private coverRectPending = false
-    private coverElement: HTMLImageElement | null = null
     // Фильтр из настроек: цветовая матрица для шейдера и остаток для CSS.
     private compiledFilter: CompiledFilter = compileFilter('')
-    // Множители насыщенности и яркости от уровневых эффектов.
-    private toneSat = 1
-    private lumBoost = 1
-    private readonly rippleUniform = new Float32Array(RIPPLE_SLOTS * 2)
 
     // Текущая скорость анимации (множитель времени ткани). Плавно меняется
     // через rescaleBlobSpeed(): на паузе замедляется, в настройках — по слайдеру.
@@ -279,6 +201,7 @@ export class CanvasBackground {
     // Консольная отладка (см. debug.ts): трассировка, пауза, переопределения.
     private trace: RenderTrace | null = null
     private traceDone: ((report: TraceReport) => void) | null = null
+    private traceTimer: number | null = null
     private traceRec: TraceFrame | null = null
     private lastFieldMs = 0
     private lastShadeMs = 0
@@ -307,6 +230,8 @@ export class CanvasBackground {
     private lastAppliedSrc: string | null = null
     private coverDebounceTimer: number | null = null
     private pendingCoverSrc: string | null = null
+    // Обложка, которая сейчас загружается (после дебаунса, до применения).
+    private loadingCoverSrc: string | null = null
     // Палитра уже применялась: первая применяется мгновенно, следующие — с переходом.
     private hasPalette = false
 
@@ -565,6 +490,7 @@ export class CanvasBackground {
     // -------------------------------------------------------------------------
 
     destroy(): void {
+        this.finishTrace()
         this.stopAnimation()
 
         if (this.coverDebounceTimer !== null) {
@@ -581,7 +507,6 @@ export class CanvasBackground {
         this.container.classList.remove('canvas-mode')
         this.unsubscribePlayer?.()
         this.unsubscribePlayer = null
-        this.rhythm.destroy()
 
         // Освобождаем WebGL-ресурсы (одного удаления canvas недостаточно, чтобы освободить память GPU).
         if (!this.disabled) {
@@ -637,10 +562,6 @@ export class CanvasBackground {
         if (!this.isAttached) return
 
         this.stopAnimation()
-        // Плеер закрыт: снимаем заявку на CSS-переменные Rhythm, чтобы он не
-        // пересчитывал стили страницы впустую. Первый кадр после attach() включит её снова.
-        this.rhythm.setEnabled(false)
-
         this.jsonPoller?.stop()
         this.coverObserver?.disconnect()
         this.coverObserver = null
@@ -760,6 +681,7 @@ export class CanvasBackground {
             this.coverDebounceTimer = null
         }
         this.pendingCoverSrc = null
+        this.loadingCoverSrc = null
         this.coverRequestId += 1
 
         // derivedColors — единственный режим, где обложка не участвует в палитре вовсе,
@@ -810,7 +732,6 @@ export class CanvasBackground {
             log(`applyTrackUpdate: track.id="${update.id}" не изменился, пропуск`)
             return
         }
-        if (this.lastJsonTrackId !== null) this.startSwirl()
         this.lastJsonTrackId = update.id
         log(`applyTrackUpdate: новый track.id="${update.id}", применяем палитру (source=${source})`)
         const palette =
@@ -828,7 +749,6 @@ export class CanvasBackground {
     }
 
     private resize(): void {
-        const gl = this.gl
         const width = this.container.clientWidth || window.innerWidth
         const height = this.container.clientHeight || window.innerHeight
 
@@ -874,8 +794,6 @@ export class CanvasBackground {
 
         // Обновляем CSS-фильтр только если он реально изменился (см. applyCanvasFilter).
         this.applyCanvasFilter(this.compiledFilter.css)
-        // Обложка могла сместиться вместе с раскладкой — перечитаем центр.
-        this.coverRectElapsed = Infinity
     }
 
     // -------------------------------------------------------------------------
@@ -1031,8 +949,12 @@ export class CanvasBackground {
     }
 
     // Доля разрешения ткани: по пресету или, в режиме «Авто», по FPS и фокусу окна.
+    private get resolutionMode(): SilkResolution {
+        return this.debugRes ?? this.settings.silkResolution
+    }
+
     private get resolutionFactor(): number {
-        switch (this.debugRes ?? this.settings.silkResolution) {
+        switch (this.resolutionMode) {
             case 'quarter':
                 return 0.25
             case 'half':
@@ -1095,7 +1017,7 @@ export class CanvasBackground {
     // разрешение, без проверки «помогло ли» (её делает обычный авто-режим).
     // Действует в режиме «Авто» (пресет «Баланс»).
     private tickInactive(time: number): void {
-        if (this.windowFocused || this.inactiveHalf || this.settings.silkResolution !== 'auto') return
+        if (this.windowFocused || this.inactiveHalf || this.resolutionMode !== 'auto') return
         if (this.inactiveWindowStart === 0) {
             this.inactiveWindowStart = time
             this.inactiveFrames = 0
@@ -1188,7 +1110,7 @@ export class CanvasBackground {
     // Режим «Авто»: раз в AUTO_RES_WINDOW_MS сравнивает FPS с целью (ограничение
     // FPS или AUTO_RES_UNLIMITED_TARGET) и переключает разрешение с гистерезисом.
     private tickAutoResolution(time: number): void {
-        if (this.settings.silkResolution !== 'auto' || this.inactiveHalf) return
+        if (this.resolutionMode !== 'auto' || this.inactiveHalf) return
         if (this.autoWindowStart === 0) {
             this.autoWindowStart = time
             this.autoFrames = 0
@@ -1264,6 +1186,7 @@ export class CanvasBackground {
             gl.endQuery(timer.TIME_ELAPSED_EXT)
             this.gpuQueries.push({ q: query, rec: this.traceRec })
         }
+        if (this.gpuQueries.length === 0) return
         // Результаты приходят с задержкой в кадр-два — забираем готовые.
         const disjoint = gl.getParameter(timer.GPU_DISJOINT_EXT) as boolean
         while (this.gpuQueries.length > 0) {
@@ -1344,7 +1267,6 @@ export class CanvasBackground {
     // -------------------------------------------------------------------------
 
     private get effectiveFadeMs(): number {
-        if (this.fadeOverrideMs !== null) return this.fadeOverrideMs
         const fade = this.settings.paletteFadeMs
         if (fade <= 0) return 0.001
         return fade / Math.max(0.01, this.settings.paletteBlendSpeed)
@@ -1367,13 +1289,6 @@ export class CanvasBackground {
         this.paletteWeights = weights
         const colors = rawColors
         this.basePalette = colors
-        // Водоворот ещё закручивается в цветах прежнего трека — новая палитра
-        // подождёт пика (см. advanceSwirl).
-        if (this.hasPalette && this.swirlT < 1 && !this.swirlPeakDone) {
-            this.swirlPending = { colors, weights }
-            log('palette ждёт пика водоворота', colors)
-            return
-        }
         // Первая палитра применяется мгновенно, следующие — плавным переходом.
         this.setSilkPalette(colors, weights, !this.hasPalette)
         this.hasPalette = true
@@ -1430,8 +1345,15 @@ export class CanvasBackground {
                 log(`applyCover: src=${src} уже в очереди на дебаунс, повтор игнорируется`)
                 return
             }
-            if (src === this.lastAppliedSrc) {
-                log(`applyCover: src=${src} совпадает с уже применённым, пропуск`)
+            // То, что уже загружается, а если ничего — то, что уже применено.
+            if (src === (this.loadingCoverSrc ?? this.lastAppliedSrc)) {
+                // Обложка вернулась, пока другая ждала дебаунса, — та больше не нужна.
+                if (this.coverDebounceTimer !== null) {
+                    window.clearTimeout(this.coverDebounceTimer)
+                    this.coverDebounceTimer = null
+                    this.pendingCoverSrc = null
+                }
+                log(`applyCover: src=${src} уже загружается или применён, пропуск`)
                 return
             }
         }
@@ -1451,6 +1373,7 @@ export class CanvasBackground {
 
     private loadCover(src: string): void {
         const requestId = ++this.coverRequestId
+        this.loadingCoverSrc = src
         log(`loadCover: начало загрузки изображения (requestId=${requestId}) src=${src}`)
         const corsImage = new Image()
         corsImage.crossOrigin = 'anonymous'
@@ -1469,9 +1392,9 @@ export class CanvasBackground {
                 const { colors: base, weights } = this.extractColors(source)
                 this.basePalette = base
                 this.coverTopPalette = base.slice(0, 2)
-                if (this.lastAppliedSrc !== null && this.lastAppliedSrc !== src) this.startSwirl()
                 this.applyPalette(base, weights)
                 this.lastAppliedSrc = src
+                this.loadingCoverSrc = null
             }
             const w = corsImage.naturalWidth
             const h = corsImage.naturalHeight
@@ -1504,6 +1427,7 @@ export class CanvasBackground {
             this.coverTopPalette = FALLBACK_PALETTE.slice(0, 2)
             this.applyPalette(FALLBACK_PALETTE)
             this.lastAppliedSrc = src
+            this.loadingCoverSrc = null
         }
         corsImage.src = src
     }
@@ -1660,172 +1584,11 @@ export class CanvasBackground {
     // -------------------------------------------------------------------------
     // Обновление состояния за кадр
     // -------------------------------------------------------------------------
-    // Данные Rhythm для этого кадра. Связь включена, только если хоть один
-    // источник что-то делает; иначе Rhythm не пишет переменные зря.
-    private musicDrive(dt: number): MusicDrive {
-        const fx = this.settings.fx
-        const wanted = this.settings.rhythmEnabled && FX_SOURCES.some(src => fx[src].amount > 0)
-        this.rhythm.setEnabled(wanted)
-        const drive = this.rhythm.advance(dt)
-        return wanted ? drive : this.silentDrive
-    }
-
-    // Смена трека: запускает водоворот. Если он ещё закручивается — просто
-    // продолжается (новая палитра заменит отложенную); если уже раскручивается
-    // — начинается заново от текущих цветов.
-    private startSwirl(): void {
-        if (!this.settings.swirlEnabled || !this.hasPalette) return
-        if (this.swirlT < 1 && !this.swirlPeakDone) return
-        this.swirlT = 0
-        this.swirlPeakDone = false
-        this.trace?.mark('водоворот: старт')
-    }
-
-    // Огибающая водоворота 0..1..0: плавный старт, пик в середине, плавная остановка.
-    private get swirlEnvelope(): number {
-        return this.swirlT >= 1 ? 0 : 0.5 - 0.5 * Math.cos(2 * Math.PI * this.swirlT)
-    }
-
-    // Угол закрутки в центре: до settings.swirlTurns оборотов на пике.
-    private get swirlAngle(): number {
-        return this.swirlTurns * 2 * Math.PI * this.swirlEnvelope
-    }
-
-    private get swirlTurns(): number {
-        return this.settings.swirlEnabled ? this.settings.swirlTurns : 0
-    }
-
-    private advanceSwirl(dt: number): void {
-        if (this.swirlT >= 1) return
-        if (!this.settings.swirlEnabled) {
-            // Выключили посреди водоворота — сразу применяем отложенную палитру.
-            this.swirlT = 1
-        } else {
-            this.swirlT = Math.min(1, this.swirlT + dt / (this.settings.swirlSeconds * 1000))
-        }
-        if (!this.swirlPeakDone && (this.swirlT >= 0.5 || this.swirlT >= 1)) {
-            this.swirlPeakDone = true
-            const pending = this.swirlPending
-            this.swirlPending = null
-            if (pending) {
-                // Новые цвета проступают, пока водоворот раскручивается.
-                this.fadeOverrideMs = this.settings.swirlSeconds * 1000 * SWIRL_FADE_SHARE
-                this.setSilkPalette(pending.colors, pending.weights, false)
-                log('водоворот: пик — палитра нового трека', pending.colors)
-            }
-        }
-    }
-
-    // Центр обложки на экране — центр всех эффектов. Положение читается не
-    // чаще раза в COVER_RECT_INTERVAL_MS, между чтениями центр плавно догоняет цель.
-    //
-    // getBoundingClientRect, вызванный посреди кадра, заставляет браузер сразу
-    // пересчитать стили и раскладку, если DOM успел измениться (в Яндекс Музыке
-    // он меняется постоянно: прогресс-бар, тексты, другие аддоны). На огромном
-    // DOM плеера это миллисекунды, и раз в полсекунды кадр опаздывал. Поэтому
-    // чтение отложено в простой главного потока (requestIdleCallback): там
-    // раскладка обычно уже посчитана, а если нет — пересчёт не задерживает кадр.
-    private advanceCenter(dt: number): void {
-        this.coverRectElapsed += dt
-        if (this.coverRectElapsed >= COVER_RECT_INTERVAL_MS && !this.coverRectPending) {
-            this.coverRectElapsed = 0
-            this.coverRectPending = true
-            const read = (): void => {
-                this.coverRectPending = false
-                if (this.isAttached) this.readCoverRect()
-            }
-            if (typeof requestIdleCallback === 'function') requestIdleCallback(read, { timeout: COVER_RECT_INTERVAL_MS * 2 })
-            else window.setTimeout(read, 0)
-        }
-        const k = 1 - Math.exp(-dt / CENTER_SMOOTH_MS)
-        this.centerX += (this.centerTargetX - this.centerX) * k
-        this.centerY += (this.centerTargetY - this.centerY) * k
-    }
-
-    private readCoverRect(): void {
-        if (!this.coverElement?.isConnected) this.coverElement = this.findCover()
-        const box = this.container.getBoundingClientRect()
-        const cover = this.coverElement?.getBoundingClientRect()
-        if (cover && cover.width > 0 && box.width > 0 && box.height > 0) {
-            this.centerTargetX = (cover.left + cover.width / 2 - box.left) / box.width
-            // В буфере WebGL ось y направлена вверх.
-            this.centerTargetY = 1 - (cover.top + cover.height / 2 - box.top) / box.height
-        } else {
-            this.centerTargetX = 0.5
-            this.centerTargetY = 0.5
-        }
-    }
-
-    // Раскладывает источники звука по выбранным эффектам и продвигает
-    // ударные эффекты на dt мс.
-    private advanceMusicFx(dt: number, drive: MusicDrive): void {
-        const acc = this.fxLevel
-        for (const key of Object.keys(acc) as FxLevelEffect[]) acc[key] = 0
-        // Старение волн.
-        for (const r of this.ripples) r.age += dt / 1000
-        if (this.ripples.length > 0 && this.ripples[0].age >= RHYTHM_RIPPLE_LIFE) this.ripples = this.ripples.filter(r => r.age < RHYTHM_RIPPLE_LIFE)
-        this.hat *= Math.exp(-dt / RHYTHM_HAT_DECAY_MS)
-
-        const fx = this.settings.fx
-        for (const src of FX_SOURCES) {
-            const { effect, amount } = fx[src]
-            if (amount <= 0) continue
-            const level = drive.level[src]
-            const hits = drive.hits[src]
-            switch (effect) {
-                case 'ripple':
-                    // Несколько ударов за кадр — одна волна.
-                    if (hits > 0) {
-                        if (this.ripples.length >= RIPPLE_SLOTS) this.ripples.shift()
-                        this.ripples.push({ age: 0, amp: amount })
-                    }
-                    break
-                case 'jitter':
-                    if (hits > 0) {
-                        this.hat = Math.max(this.hat, amount)
-                        this.hatSeed = Math.random() * 1000
-                    }
-                    break
-                case 'shift':
-                    this.colorShiftTarget += hits * RHYTHM_ONSET_SHIFT * amount
-                    break
-                case 'melt':
-                case 'surge':
-                    // Только «больше обычного»: тишина не делает ткань жёстче и не тормозит.
-                    acc[effect] += Math.max(0, level) * amount
-                    break
-                case 'none':
-                    break
-                default:
-                    acc[effect] += level * amount
-            }
-        }
-        // Сдвиг цветов держим в пределах [0, 2): шейдер всё равно берёт его по
-        // модулю 2, а точность float не теряется.
-        if (this.colorShiftTarget >= 2) {
-            this.colorShiftTarget -= 2
-            this.colorShift -= 2
-        }
-        this.colorShift += (this.colorShiftTarget - this.colorShift) * (1 - Math.exp(-dt / RHYTHM_SHIFT_MS))
-        this.toneSat = clampNumber(1 + RHYTHM_TONE_SAT * acc.saturation, 0.6, 1.5)
-        this.lumBoost = clampNumber(1 + FX_BRIGHTNESS_GAIN * acc.brightness, 0.6, 1.5)
-    }
-
     private update(dt: number): void {
-        const drive = this.musicDrive(dt)
-        this.lastDrive = drive
-        this.advanceMusicFx(dt, drive)
-        this.advanceSwirl(dt)
-        this.advanceCenter(dt)
-        // Громче обычного — течение быстрее, тише — медленнее; кик даёт короткий
-        // рывок вперёд. Меняется скорость накопления времени, поэтому без рывков.
-        const d = this.fxLevel.speed
-        const flowDt = dt * Math.max(0.2, 1 + (d > 0 ? RHYTHM_FLOW_UP : RHYTHM_FLOW_DOWN) * d) * (1 + RHYTHM_KICK_SURGE * this.fxLevel.surge)
         this.advanceSpeedTransition(dt)
-        this.silkTime += (flowDt / 1000) * this.currentSpeed * SILK_TIME_SCALE
+        this.silkTime += (dt / 1000) * this.currentSpeed * SILK_TIME_SCALE
         if (this.silkMix < 1) {
             this.silkMix = Math.min(1, this.silkMix + dt / this.effectiveFadeMs)
-            if (this.silkMix >= 1) this.fadeOverrideMs = null
         }
     }
 
@@ -1834,7 +1597,7 @@ export class CanvasBackground {
     // -------------------------------------------------------------------------
 
     // Юниформы, нужные и для расчёта полей, и для основного прохода.
-    private setFieldUniforms(u: SilkUniforms, spread: number): void {
+    private setFieldUniforms(u: SilkUniforms): void {
         const gl = this.gl
         const s = this.settings
         gl.uniform2f(u.res, this.canvas.width, this.canvas.height)
@@ -1842,10 +1605,6 @@ export class CanvasBackground {
         gl.uniform1f(u.time, this.silkTime)
         gl.uniform1f(u.flow, s.silkFlow)
         gl.uniform1f(u.scale, s.silkScale)
-        gl.uniform1f(u.spread, spread)
-        gl.uniform2fv(u.ripples, this.rippleUniform)
-        gl.uniform1f(u.swirl, this.swirlAngle + FX_TWIST_GAIN * this.fxLevel.twist)
-        gl.uniform2f(u.center, this.centerX, this.centerY)
     }
 
     // Кадр «Шёлка». В двухпроходном режиме сначала поля шума в уменьшенную
@@ -1853,18 +1612,6 @@ export class CanvasBackground {
     private draw(): void {
         const gl = this.gl
         const s = this.settings
-        const lv = this.fxLevel
-        // «Расплывание»: складки сглаживаются, цвета перетекают шире.
-        const spread = Math.min(1, lv.melt)
-        // Волны: (радиус кольца в долях высоты, сила), пустые слоты — сила 0.
-        const rip = this.rippleUniform
-        rip.fill(0)
-        this.ripples.forEach((r, i) => {
-            const fade = 1 - r.age / RHYTHM_RIPPLE_LIFE
-            rip[i * 2] = r.age * RHYTHM_RIPPLE_SPEED
-            rip[i * 2 + 1] = RHYTHM_RIPPLE_AMP * r.amp * fade * fade
-        })
-
         gl.disable(gl.BLEND)
         gl.bindVertexArray(this.silkVao)
         const gpuQuery = this.beginGpuTimer()
@@ -1875,7 +1622,7 @@ export class CanvasBackground {
             gl.bindFramebuffer(gl.FRAMEBUFFER, this.fieldFramebuffer)
             gl.viewport(0, 0, this.fieldWidth, this.fieldHeight)
             gl.useProgram(this.fieldProgram)
-            this.setFieldUniforms(this.fieldU, spread)
+            this.setFieldUniforms(this.fieldU)
             gl.drawArrays(gl.TRIANGLES, 0, 3)
             gl.bindFramebuffer(gl.FRAMEBUFFER, null)
             gl.activeTexture(gl.TEXTURE0)
@@ -1887,23 +1634,15 @@ export class CanvasBackground {
         const u = this.silkU
         gl.viewport(0, 0, this.canvas.width, this.canvas.height)
         gl.useProgram(this.silkProgram)
-        this.setFieldUniforms(u, spread)
+        this.setFieldUniforms(u)
         gl.uniform1f(u.mix, this.silkMix)
-        // Складки сглаживаются на басах и во время водоворота: туго закрученные
-        // полосы складок иначе рябили бы.
-        const folds = clampNumber(s.silkFolds * (1 + FX_FOLDS_GAIN * lv.folds), 0, 1)
-        gl.uniform1f(u.fold, folds * (1 - RHYTHM_SILK_SPREAD_FOLD * spread) * (1 - 0.7 * this.swirlEnvelope))
-        gl.uniform1f(u.sat, s.silkSaturation * this.toneSat)
-        gl.uniform1f(u.lum, s.silkBrightness * this.lumBoost)
-        gl.uniform1f(u.gloss, s.silkGloss * Math.max(0, 1 + FX_GLOSS_GAIN * lv.gloss))
-        gl.uniform2f(u.hat, RHYTHM_HAT_FOLD * this.hat, this.hatSeed % 100)
-        // Сдвиг оттенка: поворот цвета в плоскости a/b OKLab (светлота не меняется).
-        const hue = FX_HUE_GAIN * lv.hue
-        gl.uniform2f(u.hue, Math.cos(hue), Math.sin(hue))
-        // Насыщенность/контраст/яркость из фильтра настроек — одной матрицей.
-        gl.uniformMatrix3fv(u.post, false, this.compiledFilter.matrix)
-        gl.uniform3fv(u.postOffset, this.compiledFilter.offset)
-        gl.uniform1f(u.shift, this.colorShift)
+        gl.uniform1f(u.fold, s.silkFolds)
+        gl.uniform1f(u.sat, s.silkSaturation)
+        gl.uniform1f(u.lum, s.silkBrightness)
+        gl.uniform1f(u.gloss, s.silkGloss)
+        // Насыщенность/контраст/яркость из фильтра настроек — матрицами по шагам.
+        gl.uniformMatrix3fv(u.post, false, this.compiledFilter.matrices)
+        gl.uniform3fv(u.postOffset, this.compiledFilter.offsets)
         // Направление складок и сдвиг дизеринга одинаковы для всех пикселей —
         // считаем их здесь один раз, а не в шейдере на каждый пиксель.
         const ang = 0.6 + 0.25 * Math.sin(this.silkTime * (0.04 + 0.12 * s.silkFlow) * 0.7)
@@ -1929,13 +1668,6 @@ export class CanvasBackground {
     // -------------------------------------------------------------------------
 
     private traceFrame(trace: RenderTrace, time: number, updMs: number): TraceFrame {
-        const lv = this.fxLevel
-        const fx = this.settings.fx
-        const hits = this.lastDrive
-            ? FX_SOURCES.filter(src => this.lastDrive!.hits[src] > 0 && fx[src].amount > 0)
-                  .map(src => `${src}→${fx[src].effect}`)
-                  .join(' ')
-            : ''
         const r2 = (v: number): number => Math.round(v * 100) / 100
         return trace.frame(time, {
             upd: r2(updMs),
@@ -1945,12 +1677,6 @@ export class CanvasBackground {
             gpu: null,
             res: `${this.canvas.width}×${this.canvas.height}`,
             focused: this.windowFocused,
-            melt: r2(lv.melt),
-            speed: r2(lv.speed),
-            surge: r2(lv.surge),
-            hits,
-            swirl: r2(this.swirlT),
-            ripples: this.ripples.length,
             mix: r2(this.silkMix),
         })
     }
@@ -1960,6 +1686,10 @@ export class CanvasBackground {
         const done = this.traceDone
         this.trace = null
         this.traceDone = null
+        if (this.traceTimer !== null) {
+            window.clearTimeout(this.traceTimer)
+            this.traceTimer = null
+        }
         if (!trace) return
         const report = trace.finish({
             разрешение: `${this.canvas.width}×${this.canvas.height} (${this.resolutionFactor === 1 ? '1×' : this.resolutionFactor === 0.5 ? '½' : '¼'})`,
@@ -1986,7 +1716,6 @@ export class CanvasBackground {
                 'топ-2 для смеси': [...this.coverTopPalette],
                 'переход 0..1': +this.silkMix.toFixed(3),
                 'длительность перехода, мс': Math.round(this.effectiveFadeMs),
-                'ждёт пика водоворота': this.swirlPending?.colors ?? null,
                 'шейдер OKLab (6 слотов)': Array.from({ length: SILK_PALETTE_SIZE }, (_, i) =>
                     Array.from(this.silkPal.slice(i * 3, i * 3 + 3)).map(v => +v.toFixed(3)),
                 ),
@@ -1996,25 +1725,26 @@ export class CanvasBackground {
                 ]),
             }),
             cover: () => this.debugCover(),
-            rhythm: () => ({
-                связь: this.rhythm.debugState(),
-                маршруты: Object.fromEntries(FX_SOURCES.map(src => [src, `${this.settings.fx[src].effect} × ${this.settings.fx[src].amount}`])),
-                'уровневые эффекты сейчас': Object.fromEntries(Object.entries(this.fxLevel).map(([k, v]) => [k, +v.toFixed(3)])),
-                'волн в полёте': this.ripples.length,
-                дрожь: +this.hat.toFixed(3),
-                'сдвиг цветов': +this.colorShift.toFixed(3),
-            }),
             trace: (seconds, onDone) => {
                 if (this.trace) return false
                 this.trace = new RenderTrace(seconds * 1000)
                 this.traceDone = onDone
+                // Обычно отчёт выдаёт цикл отрисовки; таймер — на случай, когда
+                // кадров нет (плеер закрыт, фон выключен).
+                this.traceTimer = window.setTimeout(() => this.finishTrace(), seconds * 1000 + 250)
                 // Трассировка без рисования бессмысленна — снимаем паузу.
                 this.debugPaused = false
                 return true
             },
-            isTracing: () => this.trace !== null,
             setResolution: mode => {
                 this.debugRes = mode
+                // Замеры и решения прежнего режима к новому не относятся.
+                this.autoHalf = false
+                this.inactiveHalf = false
+                this.autoProbe = null
+                this.autoLowWindows = this.autoGoodWindows = 0
+                this.autoWindowStart = 0
+                this.inactiveWindowStart = 0
                 this.resize()
                 return `${this.canvas.width}×${this.canvas.height}`
             },
@@ -2038,24 +1768,6 @@ export class CanvasBackground {
                     this.update(1000 / 60)
                     this.draw()
                 }
-            },
-            swirl: () => {
-                const wasT = this.swirlT
-                this.startSwirl()
-                // Палитра «нового трека» — та же, чтобы видеть саму закрутку.
-                if (this.swirlT === 0 && wasT >= 1) this.swirlPending = { colors: [...this.basePalette], weights: [...this.paletteWeights] }
-                return this.settings.swirlEnabled ? 'водоворот запущен' : 'водоворот выключен в настройках'
-            },
-            ripple: amp => {
-                if (this.ripples.length >= RIPPLE_SLOTS) this.ripples.shift()
-                this.ripples.push({ age: 0, amp })
-            },
-            jitter: amp => {
-                this.hat = amp
-                this.hatSeed = Math.random() * 1000
-            },
-            shift: amount => {
-                this.colorShiftTarget += amount
             },
             resetAuto: () => {
                 this.autoHalf = false
@@ -2112,8 +1824,6 @@ export class CanvasBackground {
                 скорость: +this.currentSpeed.toFixed(3),
                 'время ткани': +this.silkTime.toFixed(2),
                 играет: this.isPlayerPlaying(),
-                водоворот: { t: +this.swirlT.toFixed(3), пикПройден: this.swirlPeakDone, угол: +this.swirlAngle.toFixed(2) },
-                'центр (обложка)': [+this.centerX.toFixed(3), +this.centerY.toFixed(3)],
             },
             настройки: { ...s },
         }
@@ -2141,7 +1851,7 @@ export class CanvasBackground {
 
     // Подбор цветов текущей обложки заново, с подробностями (семейства, оценки).
     private async debugCover(): Promise<{ url: string; palette: CoverPalette; info: AccentDebug | null; ms: number } | string> {
-        const img = this.coverElement?.isConnected ? this.coverElement : this.findCover()
+        const img = this.findCover()
         const url = this.lastAppliedSrc ?? (img ? this.pickCoverUrl(img) : '')
         if (!url) return 'обложка не найдена'
         const cors = new Image()
@@ -2215,19 +1925,13 @@ export type BackgroundDebugApi = {
     gl(): Record<string, unknown>
     palette(): Record<string, unknown>
     cover(): Promise<{ url: string; palette: CoverPalette; info: AccentDebug | null; ms: number } | string>
-    rhythm(): Record<string, unknown>
     trace(seconds: number, onDone: (report: TraceReport) => void): boolean
-    isTracing(): boolean
     setResolution(mode: SilkResolution | null): string
     setCap(fps: number | null): void
     setFpsOverlay(on: boolean): void
     pause(): void
     resume(): void
     step(frames: number): void
-    swirl(): string
-    ripple(amp: number): void
-    jitter(amp: number): void
-    shift(amount: number): void
     resetAuto(): void
     reloadPalette(): void
 }

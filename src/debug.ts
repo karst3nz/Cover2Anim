@@ -14,11 +14,10 @@
 
 import type { BackgroundDebugApi, CanvasBackground } from './background'
 import { LOG_PREFIX } from './constants'
-import { report, setLogOverride } from './log'
+import { log, report, setLogOverride } from './log'
 import type { SilkResolution } from './runtimeSettings'
 import type { TraceReport } from './trace'
 
-const QUEUE_ID = 'c2a-debug-queue'
 const RESULT_ID = 'c2a-debug-result'
 const MANUAL_ATTR = 'data-c2a-cmd'
 
@@ -149,43 +148,6 @@ const COMMANDS: Record<string, Command> = {
             return res
         },
     },
-    rhythm: {
-        args: '(секунды = 0)',
-        help: 'связь с Yandex Rhythm: источник данных, переменные --yr-*, уровни, удары, маршруты эффектов; с секундами — живая запись каждые 100 мс',
-        run: async (bg, [sec]) => {
-            const api = needBg(bg)
-            const seconds = Math.min(30, Math.max(0, num(sec, 0)))
-            if (seconds === 0) return api.rhythm()
-            const rows: Record<string, unknown>[] = []
-            const start = performance.now()
-            await new Promise<void>(resolve => {
-                const timer = window.setInterval(() => {
-                    const r = api.rhythm() as {
-                        связь: { out: { level: Record<string, number>; hits: Record<string, number> } }
-                        'уровневые эффекты сейчас': Record<string, number>
-                    }
-                    const out = r['связь'].out
-                    rows.push({
-                        t: Math.round(performance.now() - start),
-                        ...Object.fromEntries(Object.entries(out.level).map(([k, v]) => [k, +v.toFixed(2)])),
-                        удары: Object.entries(out.hits)
-                            .filter(([, v]) => v > 0)
-                            .map(([k]) => k)
-                            .join(' '),
-                    })
-                    if (performance.now() - start >= seconds * 1000) {
-                        window.clearInterval(timer)
-                        resolve()
-                    }
-                }, 100)
-            })
-            console.group(`${LOG_PREFIX} Rhythm: запись ${seconds} с`)
-            console.table(rows)
-            console.log('итог:', api.rhythm())
-            console.groupEnd()
-            return { rows, итог: api.rhythm() }
-        },
-    },
     res: {
         args: "('auto' | 'full' | 'half' | 'quarter' | 'off')",
         help: "временно задать разрешение ткани поверх пресета; 'off' — снова по пресету",
@@ -233,10 +195,6 @@ const COMMANDS: Record<string, Command> = {
         help: 'нарисовать N кадров и снова встать на паузу',
         run: (bg, [n]) => (needBg(bg).step(Math.max(1, Math.round(num(n, 1)))), 'шаг'),
     },
-    swirl: { args: '', help: 'запустить водоворот (как при смене трека)', run: bg => needBg(bg).swirl() },
-    ripple: { args: '(сила = 1)', help: 'пустить волну от обложки', run: (bg, [a]) => (needBg(bg).ripple(num(a, 1)), 'волна') },
-    jitter: { args: '(сила = 1)', help: 'дрожь складок', run: (bg, [a]) => (needBg(bg).jitter(num(a, 1)), 'дрожь') },
-    shift: { args: '(сдвиг = 0.25)', help: 'сдвинуть цвета по градиенту', run: (bg, [a]) => (needBg(bg).shift(num(a, 0.25)), 'сдвиг') },
     reload: { args: '', help: 'заново взять палитру из текущего источника', run: bg => (needBg(bg).reloadPalette(), 'палитра перезапрошена') },
     reset: { args: '', help: 'сбросить авто-разрешение и все переопределения из консоли', run: bg => (needBg(bg).resetAuto(), 'сброшено') },
 }
@@ -316,7 +274,7 @@ export function installDebugConsole(getBackground: () => CanvasBackground | null
     observer.observe(root, { attributes: true, attributeFilter: [MANUAL_ATTR] })
     take()
 
-    report("отладка: document.documentElement.dataset.c2aCmd = 'help' — список команд и обёртка c2a для консоли")
+    log("отладка: document.documentElement.dataset.c2aCmd = 'help' — список команд и обёртка c2a для консоли")
 
     return () => {
         observer.disconnect()
