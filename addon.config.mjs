@@ -3,7 +3,7 @@ const addonConfig = {
     directoryName: 'cover2anim',
     name: 'Cover2Anim',
     description: 'Создает красивый задний фон для полноэкранного плеера',
-    version: '0.5.0',
+    version: '0.5.1',
     author: 'karst3nz',
     image: 'logo.png',
     banner: 'banner.png',
