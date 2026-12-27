@@ -110,12 +110,14 @@ async function readStoreIdentity(targetDir) {
 }
 
 // Аддон из магазина можно перезаписать, только если это тот же аддон
-// (storeAddonId в addon.config.mjs совпадает) или разрешено явно.
-function assertTargetCanBeReplaced(storeIdentity, addonConfig) {
-    if (!storeIdentity) return
+// (storeAddonId в addon.config.mjs совпадает) или разрешено явно. Возвращает
+// поля магазина, которые нужно сохранить: при явной перезаписи чужого аддона —
+// никаких, иначе dev-сборка выдавала бы себя за него.
+function storeIdentityToKeep(storeIdentity, addonConfig) {
+    if (!storeIdentity) return null
     const ownStoreAddonId = String(addonConfig.storeAddonId || '').trim()
-    if (ownStoreAddonId && ownStoreAddonId === String(storeIdentity.storeAddonId || '').trim()) return
-    if (process.env.PULSESYNC_ALLOW_STORE_ADDON_OVERWRITE === '1') return
+    if (ownStoreAddonId && ownStoreAddonId === String(storeIdentity.storeAddonId || '').trim()) return storeIdentity
+    if (process.env.PULSESYNC_ALLOW_STORE_ADDON_OVERWRITE === '1') return null
     throw new Error(
         'Refusing to overwrite a store-managed addon. Set storeAddonId in addon.config.mjs to this addon store id, ' +
             'change directoryName or set PULSESYNC_ALLOW_STORE_ADDON_OVERWRITE=1 explicitly.',
@@ -211,8 +213,7 @@ export async function deliverAddon(sourceDir, addonConfig, rootDir) {
 
     const metadata = await validateSource(resolvedSourceDir, addonConfig)
     await fs.mkdir(transactionRoot, { recursive: true })
-    const storeIdentity = await readStoreIdentity(targetDir)
-    assertTargetCanBeReplaced(storeIdentity, addonConfig)
+    const storeIdentity = storeIdentityToKeep(await readStoreIdentity(targetDir), addonConfig)
     await fs.cp(resolvedSourceDir, stagingDir, { recursive: true, force: true })
     await copyLocalModules(rootDir, stagingDir)
     await fs.rm(path.join(stagingDir, SETTINGS_FILENAME), { force: true })

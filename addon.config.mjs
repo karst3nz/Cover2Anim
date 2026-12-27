@@ -9,9 +9,7 @@ const addonConfig = {
     banner: 'banner.png',
     libraryLogo: '',
     tags: ['UI'],
-    dependencies: [
-        '0a9c9c78-85ec-4d29-b2ce-51bdee762b45'
-    ],
+    dependencies: [],
     allowedUrls: ['https://avatars.yandex.net'],
     supportedVersions: [],
     requirements: { minHostApi: 1, capabilities: ['lifecycle-v1', 'async-start-v1', 'net-per-addon-v1'] },

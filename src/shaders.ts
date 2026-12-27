@@ -28,6 +28,9 @@
 // Больше нельзя: на билинейной интерполяции полей в освещении проступает сетка.
 export const FIELD_DOWNSCALE = 4
 
+// Сколько шагов CSS-фильтра считает шейдер (см. compileFilter).
+export const POST_STAGES = 4
+
 export const SILK_VERT_SRC = /* glsl */ `#version 300 es
 in vec2 a_pos;
 void main() {
@@ -35,7 +38,7 @@ void main() {
 }
 `
 
-// Юниформы, шум, искажения от событий Rhythm и расчёт полей — общие для всех программ.
+// Юниформы, шум и расчёт полей — общие для всех программ.
 const SILK_COMMON = /* glsl */ `#version 300 es
 precision highp float;
 
@@ -50,17 +53,10 @@ uniform float u_sat;         // насыщенность
 uniform float u_lum;         // общая яркость
 uniform float u_scale;       // масштаб рисунка: больше — крупнее волны и складки
 uniform float u_gloss;       // сила шёлкового блика
-uniform float u_spread;      // «расплывание» на басах [0..1]: мягче складки и переходы цветов
-uniform vec2  u_ripples[3];  // волны снейра: (радиус кольца в долях высоты, сила); сила 0 — слот пуст
-uniform vec2  u_hat;         // дрожь складок на хэте: (сила, случайная фаза удара)
-uniform float u_shift;       // сдвиг цветов по градиенту от онсетов (по модулю 2)
-uniform float u_swirl;       // угол завихрения в центре при смене трека, рад
 uniform vec2  u_dir;         // направление складок (cos, sin) — одно на кадр, считается на CPU
-uniform vec2  u_hue;         // сдвиг оттенка от музыки: (cos, sin) угла поворота в плоскости a/b OKLab
 uniform vec2  u_dither;      // сдвиг шума дизеринга на этот кадр
-uniform vec2  u_center;      // центр эффектов — центр обложки на экране (0..1, y вверх)
-uniform mat3  u_post;        // насыщенность/контраст/яркость из фильтра настроек
-uniform vec3  u_postOffset;
+uniform mat3  u_post[${POST_STAGES}];     // насыщенность/контраст/яркость из фильтра настроек, по шагам
+uniform vec3  u_postOffset[${POST_STAGES}];
 uniform vec3  u_pal[6];      // новая палитра в OKLab, от тёмного к светлому
 uniform vec3  u_prev[6];     // предыдущая палитра в OKLab
 uniform vec2  u_stops[6];    // (граница между цветами i и i+1, полуширина перехода)
@@ -122,61 +118,34 @@ vec2 fbm2(vec2 p) {
     return v / 0.875;
 }
 
-// Координаты ткани для точки экрана uv с искажениями от событий музыки.
-// Центр искажений — обложка; расстояния — в долях высоты экрана, независимо от u_scale.
+// Координаты ткани для точки экрана uv.
 vec2 silkCoord(vec2 uv, float asp) {
-    vec2 p = vec2(uv.x * asp, uv.y) / u_scale;
-    vec2 cen = vec2(u_center.x * asp, u_center.y) / u_scale;
-    vec2 dp = (p - cen) * u_scale;
-    // Смена трека: водоворот вокруг обложки, к краям закрутка слабеет.
-    if (u_swirl != 0.0) {
-        float a = u_swirl * exp(-dot(dp, dp) * 4.0);
-        float ca = cos(a), sa = sin(a);
-        dp = mat2(ca, sa, -sa, ca) * dp;
-    }
-    // Снейр: кольца-волны бегут от обложки и сдвигают ткань вдоль радиуса.
-    float dl = length(dp);
-    vec2 dir = dp / max(dl, 1e-4);
-    for (int i = 0; i < 3; i++) {
-        vec2 rp = u_ripples[i];
-        if (rp.y <= 0.0) continue;
-        float x = dl - rp.x;
-        dp += dir * rp.y * sin(x * 38.0) * exp(-x * x / 0.012);
-    }
-    return cen + dp / u_scale;
+    return vec2(uv.x * asp, uv.y) / u_scale;
 }
 
 // Поля шума в точке ткани p: (q.y, r.x, r.y, f до выравнивания).
 // Самая дорогая часть кадра — 9 обращений к решётке шума на точку.
 vec4 silkFields(vec2 p) {
-    float melt = clamp(u_spread, 0.0, 1.0);
     float s = u_time * (0.04 + 0.12 * u_flow);
     // 1. Двойное искривление пространства. Каналы каждого поля — из одного
     // двухканального FBM; поля сдвигаются по времени в разные стороны.
     vec2 q = fbm2(p * 0.75 + vec2(0.0, s));
-    // Искривление почти не меняем на басах: сильный сдвиг перестраивал бы
-    // рисунок скачком на каждом ударе вместо мягкого расплывания.
-    float wq = 2.2 + 0.12 * melt;
-    vec2 r = fbm2(p * 0.75 + wq * q + vec2(1.7, 9.2) + vec2(s * 0.6, -s * 0.5));
+    vec2 r = fbm2(p * 0.75 + 2.2 * q + vec2(1.7, 9.2) + vec2(s * 0.6, -s * 0.5));
     // 2. Значение для цвета из палитры-градиента по искривлённому полю.
-    float f = fbm(p * 0.75 + (2.4 + 0.12 * melt) * r + vec2(s * 0.2, -s * 0.15));
+    float f = fbm(p * 0.75 + 2.4 * r + vec2(s * 0.2, -s * 0.15));
     return vec4(q.y, r.x, r.y, f);
 }
 `
 
 // Цвет, рельеф, свет и дизеринг по уже посчитанным полям — дешёвая часть кадра.
 const SILK_SHADE = /* glsl */ `
-// «Расплывание» текущего пикселя, задаётся в silkShade() до вызова градиентов.
-float g_melt = 0.0;
-
 // Градиент по палитре со своими позициями цветов: до первой позиции — первый
 // цвет, между позициями — плавный переход, после последней — последний.
 vec3 gradPal(float t) {
     vec3 c = u_pal[0];
     for (int i = 0; i < 5; i++) {
         vec2 e = u_stops[i];
-        float w = e.y * (1.0 + 1.5 * g_melt);
-        c = mix(c, u_pal[i + 1], smoothstep(e.x - w, e.x + w + 1e-4, t));
+        c = mix(c, u_pal[i + 1], smoothstep(e.x - e.y, e.x + e.y + 1e-4, t));
     }
     return c;
 }
@@ -185,8 +154,7 @@ vec3 gradPrev(float t) {
     vec3 c = u_prev[0];
     for (int i = 0; i < 5; i++) {
         vec2 e = u_prevStops[i];
-        float w = e.y * (1.0 + 1.5 * g_melt);
-        c = mix(c, u_prev[i + 1], smoothstep(e.x - w, e.x + w + 1e-4, t));
+        c = mix(c, u_prev[i + 1], smoothstep(e.x - e.y, e.x + e.y + 1e-4, t));
     }
     return c;
 }
@@ -209,16 +177,11 @@ vec3 oklabToSrgb(vec3 lab) {
 vec4 silkShade(vec2 uv, vec2 p, vec4 fl) {
     float qy = fl.x;
     vec2 r = fl.yz;
-    g_melt = clamp(u_spread, 0.0, 1.0);
 
     // Выравнивание: значения fbm распределены почти нормально (среднее ~0.505,
     // σ ~0.13). Логистическая аппроксимация функции распределения делает f
     // равномерным, и полоса градиента шириной w занимает ~w экрана.
     float f = 1.0 / (1.0 + exp(-1.702 * (fl.w - 0.505) / 0.13));
-    // Онсеты: цвета перетекают по градиенту. «Пила туда-обратно» вместо
-    // повтора по кругу — без шва между самым тёмным и самым светлым цветом,
-    // а доли цветов на экране сохраняются.
-    f = 1.0 - abs(1.0 - mod(f + u_shift, 2.0));
     // Старая палитра нужна только во время перехода (2–3 с при смене трека):
     // u_mix одинаков для всех пикселей, поэтому ветвление не расщепляет варпы.
     vec3 lab = gradPal(f);
@@ -226,13 +189,9 @@ vec4 silkShade(vec2 uv, vec2 p, vec4 fl) {
         float pm = u_mix * u_mix * (3.0 - 2.0 * u_mix);
         lab = mix(gradPrev(f), lab, pm);
     }
-    lab.yz = mat2(u_hue.x, u_hue.y, -u_hue.y, u_hue.x) * lab.yz;
 
     // 3. Рельеф складок
     float ph = dot(p, u_dir) * 19.0 + (r.x - 0.5) * 22.0 + (qy - 0.5) * 9.0;
-    // Хэт: гребни складок мелко вздрагивают, по-разному в разных местах ткани.
-    ph += u_hat.x * sin(p.x * 7.0 + p.y * 5.0 + u_hat.y);
-
     const float E = 0.035;
     float sh = sin(ph * 0.5), rt = sqrt(sh * sh + E);
     float crest = 1.0 + sqrt(E) - rt;          // скруглённый гребень
@@ -270,8 +229,10 @@ vec4 silkShade(vec2 uv, vec2 p, vec4 fl) {
     vec3 col = oklabToSrgb(lab);
     col += spec * u_gloss * u_fold * (col * 0.9 + 0.12);    // шёлковый блик
     // Фильтр из настроек (saturate/contrast/brightness), как сделал бы CSS,
-    // но без отдельного прохода композитора по всему экрану.
-    col = clamp(u_post * clamp(col, 0.0, 1.0) + u_postOffset, 0.0, 1.0);
+    // но без отдельного прохода композитора по всему экрану. CSS ограничивает
+    // значения [0..1] после каждой функции, поэтому и здесь — после каждого шага.
+    col = clamp(col, 0.0, 1.0);
+    for (int i = 0; i < ${POST_STAGES}; i++) col = clamp(u_post[i] * col + u_postOffset[i], 0.0, 1.0);
 
     // 5. Дизеринг
     vec2 fc = gl_FragCoord.xy + u_dither;

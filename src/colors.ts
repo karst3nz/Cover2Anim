@@ -1,9 +1,8 @@
-import { BG_LIGHTNESS_DARK_FLOOR, FALLBACK_PALETTE, PALETTE_WAVE_SPREAD } from './constants'
 import { log } from './log'
 
 // Дополняет 4-цветную палитру от derivedColors до EXTRACTED_PALETTE_SIZE=6,
-// повторяя первые два цвета. Так палитра блобов «дышит» равномерно и попадает
-// в 6-цветный контракт extractColors().
+// повторяя первые два цвета. Так получается 6 цветов,
+// которые принимает шейдер.
 export function expandDerivedPalette(colors: readonly [string, string, string, string]): string[] {
     const expanded = [colors[0], colors[1], colors[2], colors[3], colors[0], colors[1]]
     log('expandDerivedPalette: 4-цветная палитра расширена до 6 цветов', { исходная: colors, результат: expanded })
@@ -46,14 +45,9 @@ export function mixDerivedWithCover(derived: readonly [string, string, string, s
 // ---------------------------------------------------------------------------
 // Цветовые утилиты — единая реализация hex/rgb/hsl-конвертации.
 // Используются и на уровне модуля (blendHslHalf/mixDerivedWithCover), и
-// внутри CanvasBackground (блобы, переходы фона, извлечение палитры из
-// обложки), чтобы не поддерживать две параллельные реализации одной и той же
+// в палитре «Шёлка», чтобы не поддерживать две параллельные реализации одной и той же
 // математики.
 // ---------------------------------------------------------------------------
-
-export function clamp01(value: number): number {
-    return Math.max(0, Math.min(1, value))
-}
 
 export function lerp(a: number, b: number, t: number): number {
     return a + (b - a) * t
@@ -76,13 +70,6 @@ export function hexToRgbFloat(hex: string): [number, number, number] {
 
 export function rgbToHex(r: number, g: number, b: number): string {
     return '#' + [r, g, b].map(v => v.toString(16).padStart(2, '0')).join('')
-}
-
-// Линейно интерполирует между двумя hex-цветами в RGB-пространстве.
-export function blendHex(a: string, b: string, t: number): string {
-    const ca = hexToRgb(a)
-    const cb = hexToRgb(b)
-    return rgbToHex(Math.round(lerp(ca.r, cb.r, t)), Math.round(lerp(ca.g, cb.g, t)), Math.round(lerp(ca.b, cb.b, t)))
 }
 
 export function rgbToHsl(r: number, g: number, b: number): { h: number; s: number; l: number } {
@@ -160,50 +147,6 @@ export function hslToRgb(h: number, s: number, l: number): { r: number; g: numbe
 export function hslToHex(h: number, s: number, l: number): string {
     const { r, g, b } = hslToRgb(h, s, l)
     return rgbToHex(r, g, b)
-}
-
-// Вычисляет цвет bgDiv по топовому кластеру палитры обложки: сохраняет H и S,
-// а L линейно интерполируется от BG_LIGHTNESS_DARK_FLOOR (для L=0 в обложке)
-// к bgLightness (для L=1). При bgLightness=1 фон совпадает с доминантой; при
-// bgLightness=0.9 — почти совпадает; floor не даёт провалиться в чёрный для
-// очень тёмных обложек.
-//
-// ВАЖНО: у HSL знаменатель формулы S — (max+min) при L≈0 и (2-max-min) при
-// L≈1 — стремится к нулю. Из-за этого для почти-чёрных или почти-белых
-// пикселей (типичный тёмный фон обложки + JPEG-шум в 2-3 значения на канал)
-// S и H вычисляются из чистого шума сжатия и могут давать S=15-20% и
-// произвольный H. Пока цвет тёмный, этот шум не виден. Но именно этот
-// почти-чёрный кластер чаще всего оказывается «доминирующим» (самый большой
-// по площади — фон обложки), и когда мы поднимаем его L до bgLightness
-// (~0.9), шумовой оттенок становится ярко видимым цветным кастом (часто
-// зеленоватым/оливковым) вместо нейтрального серого. saturationConfidence
-// гасит S тем сильнее, чем ближе L исходного цвета к 0 или к 1.
-export function dominantBgFromPalette(palette: string[], bgLightness: number): string {
-    const dominant = palette.length > 0 ? palette[0] : FALLBACK_PALETTE[0]
-    const { h, s, l } = hexToHsl(dominant)
-
-    // На L=0 или L=1 доверия к S нет вовсе (0), к L=0.12/0.88 — доверие полное (1).
-    const NOISE_FLOOR_L = 0.12
-    const saturationConfidence = Math.min(clamp01(l / NOISE_FLOOR_L), clamp01((1 - l) / NOISE_FLOOR_L))
-    const reliableS = s * saturationConfidence
-
-    const l2 = BG_LIGHTNESS_DARK_FLOOR + (bgLightness - BG_LIGHTNESS_DARK_FLOOR) * l
-    const { r, g, b } = hslToRgb(h, reliableS, clamp01(l2))
-    return rgbToHex(r, g, b)
-}
-
-// Возвращает сдвиг фазы бленда фона в координатах colorMix [0..1], чтобы
-// кривая фона совпадала с одной из кривых блобов. У блобов:
-//   colorOffset_i = (i / paletteLength) * PALETTE_WAVE_SPREAD,
-//   rawT_i = clamp(blob.colorMix - colorOffset_i).
-// Фон не имеет индекса i — берём медиану диапазона: (paletteLength-1)/(2*paletteLength) *
-// PALETTE_WAVE_SPREAD. Для нечётной длины палитры это ровно середина волны; для чётной —
-// смещён на половину шага к более «позднему» блобу. В обоих случаях фон стартует и
-// финиширует вместе со всеми блобами (colorMix=0..1 — общая шкала).
-export function computeBgColorOffset(paletteLength: number): number {
-    if (paletteLength <= 0) return 0
-    const denom = 2 * paletteLength
-    return ((paletteLength - 1) / denom) * PALETTE_WAVE_SPREAD
 }
 
 // Поднимает тёмные цвета палитры «Шёлка» до minLightness, чтобы в тенях

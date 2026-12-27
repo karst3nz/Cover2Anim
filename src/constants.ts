@@ -36,12 +36,6 @@ const COVER_DEBOUNCE_MS = 200
 // иначе reflow DOM съест несколько процентов FPS.
 const FPS_UPDATE_INTERVAL_MS = 500
 
-// --- Подложка (используется в colors.ts: dominantBgFromPalette) ---
-// Минимальный L фона: даже для L=0 в обложке bgDiv остаётся читаемым,
-// а не «уходит» в чёрный. 0.18 — небольшой подъём, чтобы UI плеера
-// не проваливался.
-const BG_LIGHTNESS_DARK_FLOOR = 0.18
-
 // Скорость анимации ткани на паузе в плеере (множитель)
 const BLOB_PAUSE_SPEED = 0.25
 
@@ -51,14 +45,11 @@ const BLOB_SPEED_MAX = 4
 const BLOB_SPEED_DEFAULT = 1.25
 
 // --- Производительность ---
-// Ограничение частоты кадров. Ткань течёт медленно — 30 fps хватает
-// для плавности, а без лимита rAF крутится на частоте монитора (144+ Гц).
+// Ограничение частоты кадров. Без лимита rAF крутится на частоте монитора
+// (144+ Гц). 60 по умолчанию — плавно; кому нужно экономнее, есть пресеты.
 const MAX_FPS_DEFAULT = 60
 const MAX_FPS_MIN = 0
 const MAX_FPS_MAX = 240
-
-// --- Волна бленда палитры (используется в colors.ts: computeBgColorOffset) ---
-const PALETTE_WAVE_SPREAD = 0.25
 
 // Дополнительный CSS-фильтр по умолчанию. blur() и drop-shadow() из него
 // вырезаются: размытие стёрло бы складки ткани.
@@ -137,78 +128,6 @@ const SILK_AREA_MIX_MAX = 1
 // по умолчанию ткань текла так же спокойно, как в прототипе.
 const SILK_TIME_SCALE = 0.8
 
-// --- Реакция на музыку (Yandex Rhythm) ---
-// Коэффициент каждого эффекта в настройках: множитель базовой силы ниже.
-// 1 — спокойная реакция по умолчанию, 0 — эффекта нет.
-const FX_AMOUNT_DEFAULT = 1
-const FX_AMOUNT_MIN = 0
-const FX_AMOUNT_MAX = 3
-// Сглаживание: постоянная времени нарастания и затухания, мс.
-const RHYTHM_ATTACK_MS = 60
-const RHYTHM_RELEASE_MS = 320
-// Шаг опроса CSS-переменных --yr-* (Rhythm обновляет их не чаще 30 раз в секунду).
-const RHYTHM_CSS_POLL_MS = 33
-// Медленное среднее басов и энергии («обычный» уровень трека), мс.
-const RHYTHM_AVERAGE_MS = 3000
-// Усиление отклонения от среднего: бас на 0.15 громче обычного → ~0.4.
-const RHYTHM_BASS_GAIN = 2.5
-const RHYTHM_ENERGY_GAIN = 2
-// Громкость → скорость: прибавка при drive = +1 и снижение при −1.
-const RHYTHM_FLOW_UP = 0.5
-const RHYTHM_FLOW_DOWN = 0.2
-// Басы → расплывание: насколько сглаживаются складки ткани.
-const RHYTHM_SILK_SPREAD_FOLD = 0.35
-
-// Значение --yr-kick в покое (шаг квантования Rhythm), ниже — не удар.
-const RHYTHM_KICK_FLOOR = 0.03
-// Кик → рывок течения: прибавка скорости времени на пике удара (импульс
-// затухает за ~150 мс, ткань проталкивается вперёд на долю секунды хода).
-const RHYTHM_KICK_SURGE = 1.2
-// Снейр → волна-рябь: скорость кольца (доля высоты экрана в секунду),
-// длительность жизни волны (с) и сила искажения.
-const RHYTHM_RIPPLE_SPEED = 0.8
-const RHYTHM_RIPPLE_LIFE = 1.6
-const RHYTHM_RIPPLE_AMP = 0.03
-// Хэт → мелкая дрожь: затухание (мс) и сдвиг фазы складок.
-const RHYTHM_HAT_DECAY_MS = 90
-const RHYTHM_HAT_FOLD = 0.15
-// Тембр → насыщенность: сглаживание (мс), нейтральный тембр (0..1)
-// и размах множителя насыщенности при tone = ±1.
-const RHYTHM_TONE_MS = 2500
-const RHYTHM_TONE_NEUTRAL = 0.5
-const RHYTHM_TONE_SAT = 0.15
-// Атаки (онсеты) → перетекание цветов: сдвиг по градиенту на атаку и сглаживание (мс).
-const RHYTHM_ONSET_SHIFT = 0.01
-const RHYTHM_SHIFT_MS = 600
-// «Удар» непрерывного источника (басы, громкость, тембр): уровень поднялся
-// выше RHYTHM_EDGE_ON; следующий — только после спада ниже RHYTHM_EDGE_OFF.
-const RHYTHM_EDGE_ON = 0.5
-const RHYTHM_EDGE_OFF = 0.25
-// Затухание огибающей источников-событий (снейр, хэт, атаки, доли), мс.
-const RHYTHM_EVENT_ENV_MS = 160
-// Сила уровневых эффектов при уровне источника 1 и силе 1.
-const FX_BRIGHTNESS_GAIN = 0.12
-const FX_FOLDS_GAIN = 0.5
-const FX_GLOSS_GAIN = 1
-const FX_HUE_GAIN = 0.5
-const FX_TWIST_GAIN = 0.8
-
-// Смена трека → водоворот: обороты в центре (вокруг обложки) и длительность.
-// Первая половина — закрутка в цветах прежнего трека, на пике палитра
-// меняется, вторая половина — раскрутка в цветах нового.
-const SWIRL_TURNS_DEFAULT = 10
-const SWIRL_TURNS_MIN = 1
-const SWIRL_TURNS_MAX = 20
-const SWIRL_SECONDS_DEFAULT = 6
-const SWIRL_SECONDS_MIN = 2
-const SWIRL_SECONDS_MAX = 15
-// Доля длительности водоворота, за которую новая палитра проступает после пика.
-const SWIRL_FADE_SHARE = 0.3
-// Как часто перечитывать положение обложки на экране (центр эффектов), мс.
-const COVER_RECT_INTERVAL_MS = 500
-// Сглаживание перемещения центра эффектов за обложкой, мс.
-const CENTER_SMOOTH_MS = 300
-
 // --- Авто-разрешение ткани ---
 // Когда окно не в фокусе, Windows и драйвер отдают видеокарту в первую очередь
 // активному окну (например, игре на другом мониторе), и фону не хватает
@@ -257,7 +176,6 @@ const LOG_PREFIX = '[Cover2Anim]'
 export type { PaletteSource }
 
 export {
-    BG_LIGHTNESS_DARK_FLOOR,
     COVER_DEBOUNCE_MS,
     COVER_DEFAULT_SIZE_PX,
     COVER_FETCH_SIZE,
@@ -270,7 +188,6 @@ export {
     RECONCILE_THROTTLE_MS,
     MODAL_SELECTOR,
     PALETTE_FADE_MS,
-    PALETTE_WAVE_SPREAD,
     POSTER_CONTENT_SELECTOR,
     RETRY_DELAY_MS,
     BLOB_SPEED_MAX,
@@ -318,47 +235,6 @@ export {
     SILK_GLOSS_MIN,
     SILK_GLOSS_MAX,
     SILK_TIME_SCALE,
-    RHYTHM_ATTACK_MS,
-    RHYTHM_RELEASE_MS,
-    RHYTHM_CSS_POLL_MS,
-    RHYTHM_AVERAGE_MS,
-    RHYTHM_BASS_GAIN,
-    RHYTHM_ENERGY_GAIN,
-    RHYTHM_FLOW_UP,
-    RHYTHM_FLOW_DOWN,
-    RHYTHM_SILK_SPREAD_FOLD,
-    RHYTHM_KICK_FLOOR,
-    RHYTHM_KICK_SURGE,
-    RHYTHM_RIPPLE_SPEED,
-    RHYTHM_RIPPLE_LIFE,
-    RHYTHM_RIPPLE_AMP,
-    RHYTHM_HAT_DECAY_MS,
-    RHYTHM_HAT_FOLD,
-    RHYTHM_TONE_MS,
-    RHYTHM_TONE_NEUTRAL,
-    RHYTHM_TONE_SAT,
-    RHYTHM_ONSET_SHIFT,
-    RHYTHM_SHIFT_MS,
-    RHYTHM_EDGE_ON,
-    RHYTHM_EDGE_OFF,
-    RHYTHM_EVENT_ENV_MS,
-    FX_BRIGHTNESS_GAIN,
-    FX_FOLDS_GAIN,
-    FX_GLOSS_GAIN,
-    FX_HUE_GAIN,
-    FX_TWIST_GAIN,
-    FX_AMOUNT_DEFAULT,
-    FX_AMOUNT_MIN,
-    FX_AMOUNT_MAX,
-    SWIRL_TURNS_DEFAULT,
-    SWIRL_TURNS_MIN,
-    SWIRL_TURNS_MAX,
-    SWIRL_SECONDS_DEFAULT,
-    SWIRL_SECONDS_MIN,
-    SWIRL_SECONDS_MAX,
-    SWIRL_FADE_SHARE,
-    COVER_RECT_INTERVAL_MS,
-    CENTER_SMOOTH_MS,
     AUTO_RES_WINDOW_MS,
     AUTO_RES_DOWN_RATIO,
     AUTO_RES_UP_RATIO,

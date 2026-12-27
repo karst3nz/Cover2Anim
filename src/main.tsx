@@ -26,6 +26,7 @@ function startBackground(api: AddonApi): void {
     let background: CanvasBackground | null = null
     let cancelRetry: (() => void) | null = null
     let retriesLeft = MAX_RETRIES
+    let failedContainer: HTMLElement | null = null
 
     const clearRetry = (): void => {
         cancelRetry?.()
@@ -48,6 +49,7 @@ function startBackground(api: AddonApi): void {
             }, RETRY_DELAY_MS)
             return
         }
+        if (container === failedContainer) return
         try {
             if (!background) {
                 const runtime = readRuntimeSettings()
@@ -60,6 +62,7 @@ function startBackground(api: AddonApi): void {
             clearRetry()
             retriesLeft = MAX_RETRIES
         } catch (err) {
+            failedContainer = container
             error('не удалось запустить фон', err)
         }
     }
@@ -107,9 +110,21 @@ function startBackground(api: AddonApi): void {
     // мутаций бывает много за кадр. Раньше на каждую запись делался
     // querySelector по поддереву — это заметно ело кадры. Теперь записи
     // только отмечаются, а одна проверка модалки и обложки выполняется не
-    // чаще раза в RECONCILE_THROTTLE_MS.
+    // чаще раза в RECONCILE_THROTTLE_MS. Исключение — появление модалки, пока
+    // фона в плеере нет: он ставится сразу, до первой отрисовки, иначе мелькает
+    // стандартный фон.
+    const addsModal = (records: MutationRecord[]): boolean =>
+        records.some(record =>
+            Array.from(record.addedNodes).some(
+                node => node instanceof Element && (node.matches(MODAL_SELECTOR) || node.querySelector(MODAL_SELECTOR) !== null),
+            ),
+        )
     let reconcileTimer: number | null = null
     const observer = new MutationObserver(records => {
+        if (!background?.currentContainer()?.isConnected && addsModal(records)) {
+            reconcileBackground()
+            return
+        }
         if (reconcileTimer !== null) return
         let structural = false
         for (const record of records) {
